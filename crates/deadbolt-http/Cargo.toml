@@ -1,0 +1,28 @@
+[package]
+name = "deadbolt-http"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+deadbolt-core = { path = "../deadbolt-core" }
+hex = { workspace = true }
+hyper = { workspace = true }
+reqwest = { workspace = true }
+secrecy = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tower = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true

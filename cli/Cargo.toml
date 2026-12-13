@@ -1,0 +1,29 @@
+[package]
+name = "deadbolt"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+clap = { workspace = true }
+deadbolt-core = { path = "../crates/deadbolt-core" }
+deadbolt-compiler = { path = "../crates/deadbolt-compiler" }
+deadbolt-http = { path = "../crates/deadbolt-http" }
+deadbolt-mcp = { path = "../crates/deadbolt-mcp" }
+ed25519-dalek = { workspace = true }
+figment = { workspace = true }
+hex = { workspace = true }
+rand_core = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

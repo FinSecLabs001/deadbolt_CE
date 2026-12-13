@@ -1,0 +1,486 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::OpenOptions,
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+use chrono::{DateTime, Duration, Utc};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{AuditEntry, AuditSink, DeadboltError};
+
+const DOMAIN: &[u8] = b"deadbolt.session-handoff.v1\0";
+const MAX_NONCES: usize = 100_000;
+const INITIAL_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+pub struct NodeSigner {
+    node_id: String,
+    signing_key: SigningKey,
+    verifier: HandoffVerifier,
+}
+
+pub struct LineageSession {
+    pub session_id: Uuid,
+    pub agent_id: String,
+    sequence: u64,
+    hash: String,
+}
+
+impl NodeSigner {
+    pub fn new(
+        node_id: String,
+        signing_key: SigningKey,
+        mut trusted_keys: HashMap<String, VerifyingKey>,
+        quota_lock_path: impl AsRef<Path>,
+        nonce_path: impl AsRef<Path>,
+    ) -> Result<Self, DeadboltError> {
+        let public_key = signing_key.verifying_key();
+        if trusted_keys
+            .get(&node_id)
+            .is_some_and(|key| key != &public_key)
+        {
+            return Err(invalid(
+                "configured local public key does not match signing key",
+            ));
+        }
+        trusted_keys.insert(node_id.clone(), public_key);
+        let verifier =
+            HandoffVerifier::new(node_id.clone(), trusted_keys, quota_lock_path, nonce_path)?;
+        Ok(Self {
+            node_id,
+            signing_key,
+            verifier,
+        })
+    }
+
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    pub fn public_key(&self) -> VerifyingKey {
+        self.signing_key.verifying_key()
+    }
+
+    pub async fn begin(
+        &self,
+        token: Option<SessionHandoffToken>,
+        audit: &dyn AuditSink,
+        protocol: &str,
+    ) -> Result<LineageSession, DeadboltError> {
+        if let Some(token) = token {
+            self.verifier.verify_and_consume(&token)?;
+            let migrating = token.source_node_id != self.node_id;
+            let mut session = LineageSession {
+                session_id: token.session_id,
+                agent_id: token.agent_id,
+                sequence: token.last_session_seq,
+                hash: token.last_event_hash,
+            };
+            let action = if migrating {
+                "SESSION_MIGRATED"
+            } else {
+                "SESSION_RESUMED"
+            };
+            self.record(&mut session, audit, lifecycle_entry(protocol, action))
+                .await?;
+            Ok(session)
+        } else {
+            let mut session = LineageSession {
+                session_id: Uuid::now_v7(),
+                agent_id: Uuid::now_v7().to_string(),
+                sequence: 0,
+                hash: INITIAL_HASH.to_owned(),
+            };
+            self.record(
+                &mut session,
+                audit,
+                lifecycle_entry(protocol, "SESSION_STARTED"),
+            )
+            .await?;
+            Ok(session)
+        }
+    }
+
+    pub async fn record(
+        &self,
+        session: &mut LineageSession,
+        audit: &dyn AuditSink,
+        mut entry: AuditEntry,
+    ) -> Result<(), DeadboltError> {
+        let sequence = session
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| invalid("session sequence overflow"))?;
+        entry.node_id = Some(self.node_id.clone());
+        entry.agent_id = Some(session.agent_id.clone());
+        entry.session_id = Some(session.session_id);
+        entry.session_seq = Some(sequence);
+        entry.prev_session_hash = Some(session.hash.clone());
+        entry.pid = Some(std::process::id());
+        let hash = audit.record_lineage(entry).await?;
+        session.sequence = sequence;
+        session.hash = hash;
+        Ok(())
+    }
+
+    pub fn issue(&self, session: &LineageSession) -> Result<SessionHandoffToken, DeadboltError> {
+        let now = Utc::now();
+        let mut token = SessionHandoffToken {
+            jti: Uuid::now_v7(),
+            session_id: session.session_id,
+            agent_id: session.agent_id.clone(),
+            last_session_seq: session.sequence,
+            last_event_hash: session.hash.clone(),
+            source_node_id: self.node_id.clone(),
+            target_node_id: None,
+            issued_at: now,
+            expires_at: now + Duration::seconds(30),
+            signature_hex: String::new(),
+        };
+        token.sign(&self.signing_key)?;
+        Ok(token)
+    }
+}
+
+fn lifecycle_entry(protocol: &str, action: &str) -> AuditEntry {
+    AuditEntry {
+        timestamp: Utc::now(),
+        request_id: Uuid::now_v7(),
+        actor: "deadbolt".to_owned(),
+        protocol: protocol.to_owned(),
+        tool_name: None,
+        action: action.to_owned(),
+        resource: String::new(),
+        decision: "allow".to_owned(),
+        shadow_telemetry: None,
+        node_id: None,
+        node_seq_num: None,
+        node_prev_hash: None,
+        agent_id: None,
+        session_id: None,
+        session_seq: None,
+        prev_session_hash: None,
+        pid: None,
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionHandoffToken {
+    pub jti: Uuid,
+    pub session_id: Uuid,
+    pub agent_id: String,
+    pub last_session_seq: u64,
+    pub last_event_hash: String,
+    pub source_node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node_id: Option<String>,
+    pub issued_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub signature_hex: String,
+}
+
+#[derive(Serialize)]
+struct SignedClaims<'a> {
+    jti: Uuid,
+    session_id: Uuid,
+    agent_id: &'a str,
+    last_session_seq: u64,
+    last_event_hash: &'a str,
+    source_node_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_node_id: Option<&'a str>,
+    issued_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+}
+
+impl SessionHandoffToken {
+    pub fn sign(&mut self, key: &SigningKey) -> Result<(), DeadboltError> {
+        self.signature_hex = hex::encode(key.sign(&self.signing_bytes()?).to_bytes());
+        Ok(())
+    }
+
+    fn signing_bytes(&self) -> Result<Vec<u8>, DeadboltError> {
+        let claims = SignedClaims {
+            jti: self.jti,
+            session_id: self.session_id,
+            agent_id: &self.agent_id,
+            last_session_seq: self.last_session_seq,
+            last_event_hash: &self.last_event_hash,
+            source_node_id: &self.source_node_id,
+            target_node_id: self.target_node_id.as_deref(),
+            issued_at: self.issued_at,
+            expires_at: self.expires_at,
+        };
+        let mut bytes = DOMAIN.to_vec();
+        bytes.extend(serde_json::to_vec(&claims).map_err(invalid)?);
+        Ok(bytes)
+    }
+}
+
+pub struct HandoffVerifier {
+    local_node_id: String,
+    trusted_keys: HashMap<String, VerifyingKey>,
+    quota_lock_path: PathBuf,
+    nonce_path: PathBuf,
+}
+
+impl HandoffVerifier {
+    pub fn new(
+        local_node_id: String,
+        trusted_keys: HashMap<String, VerifyingKey>,
+        quota_lock_path: impl AsRef<Path>,
+        nonce_path: impl AsRef<Path>,
+    ) -> Result<Self, DeadboltError> {
+        if local_node_id.trim().is_empty() {
+            return Err(invalid("local node ID is empty"));
+        }
+        let quota_lock_path = quota_lock_path.as_ref().to_path_buf();
+        let nonce_path = nonce_path.as_ref().to_path_buf();
+        let canonical_lock = std::fs::canonicalize(&quota_lock_path).map_err(invalid)?;
+        match std::fs::canonicalize(&nonce_path) {
+            Ok(path) if path == canonical_lock => {
+                return Err(invalid("nonce file cannot be the quota lock file"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(invalid(error)),
+        }
+        Ok(Self {
+            local_node_id,
+            trusted_keys,
+            quota_lock_path,
+            nonce_path,
+        })
+    }
+
+    pub fn verify_and_consume(&self, token: &SessionHandoffToken) -> Result<(), DeadboltError> {
+        self.verify_at(token, Utc::now())
+    }
+
+    fn verify_at(
+        &self,
+        token: &SessionHandoffToken,
+        now: DateTime<Utc>,
+    ) -> Result<(), DeadboltError> {
+        if token.jti.get_version_num() != 7 || token.session_id.get_version_num() != 7 {
+            return Err(invalid("nonce and session ID must be UUIDv7"));
+        }
+        if token.last_session_seq == u64::MAX {
+            return Err(invalid("session sequence cannot be advanced"));
+        }
+        if token.agent_id.trim().is_empty()
+            || token.source_node_id.trim().is_empty()
+            || token.agent_id.len() > 512
+            || token.source_node_id.len() > 512
+        {
+            return Err(invalid("invalid agent or source node ID"));
+        }
+        if token.last_event_hash.len() != 64
+            || !token
+                .last_event_hash
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
+            return Err(invalid("last event hash must be lowercase SHA-256 hex"));
+        }
+        if token.issued_at > now
+            || now > token.expires_at
+            || token.expires_at <= token.issued_at
+            || token.expires_at - token.issued_at > Duration::seconds(30)
+        {
+            return Err(invalid(
+                "token is expired, not yet valid, or exceeds the 30-second lifetime",
+            ));
+        }
+        if token
+            .target_node_id
+            .as_ref()
+            .is_some_and(|target| target != &self.local_node_id)
+        {
+            return Err(invalid("token targets a different node"));
+        }
+        let key = self
+            .trusted_keys
+            .get(&token.source_node_id)
+            .ok_or_else(|| invalid("source node is not trusted"))?;
+        let signature_bytes = hex::decode(&token.signature_hex).map_err(invalid)?;
+        let signature = Signature::from_slice(&signature_bytes).map_err(invalid)?;
+        key.verify_strict(&token.signing_bytes()?, &signature)
+            .map_err(invalid)?;
+        self.consume_nonce(token.jti, token.expires_at, now)
+    }
+
+    fn consume_nonce(
+        &self,
+        jti: Uuid,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), DeadboltError> {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.quota_lock_path)
+            .map_err(|error| invalid(format!("could not open nonce lock: {error}")))?;
+        lock.lock()
+            .map_err(|error| invalid(format!("could not lock nonce state: {error}")))?;
+        let mut nonces: BTreeMap<Uuid, DateTime<Utc>> = match std::fs::File::open(&self.nonce_path)
+        {
+            Ok(mut file) => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes).map_err(invalid)?;
+                serde_json::from_slice(&bytes).map_err(invalid)?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(invalid(error)),
+        };
+        nonces.retain(|_, expiry| *expiry >= now);
+        if nonces.contains_key(&jti) {
+            return Err(DeadboltError::HandoffReplayDetected(jti.to_string()));
+        }
+        if nonces.len() >= MAX_NONCES {
+            return Err(invalid("nonce cache is full"));
+        }
+        nonces.insert(jti, expires_at);
+        let bytes = serde_json::to_vec(&nonces).map_err(invalid)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.nonce_path)
+            .map_err(invalid)?;
+        file.seek(SeekFrom::Start(0)).map_err(invalid)?;
+        file.set_len(0).map_err(invalid)?;
+        file.write_all(&bytes).map_err(invalid)?;
+        file.sync_data().map_err(invalid)?;
+        Ok(())
+    }
+}
+
+fn invalid(error: impl std::fmt::Display) -> DeadboltError {
+    DeadboltError::InvalidSessionToken(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use chrono::{Duration, Utc};
+    use ed25519_dalek::SigningKey;
+    use uuid::Uuid;
+
+    use super::{HandoffVerifier, NodeSigner, SessionHandoffToken};
+    use crate::{DeadboltError, JsonlHashChainSink, QuotaManager, QuotaMode, verify_audit_logs};
+
+    #[tokio::test]
+    async fn node_signer_migrates_a_session_between_audit_chains()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let qa = QuotaManager::open(a.join("ce_usage.json"), QuotaMode::Community)?;
+        let qb = QuotaManager::open(b.join("ce_usage.json"), QuotaMode::Community)?;
+        let ka = SigningKey::from_bytes(&[1; 32]);
+        let kb = SigningKey::from_bytes(&[2; 32]);
+        let signer_a = NodeSigner::new(
+            "a".to_owned(),
+            ka.clone(),
+            HashMap::new(),
+            qa.state_path(),
+            a.join("nonces.json"),
+        )?;
+        let signer_b = NodeSigner::new(
+            "b".to_owned(),
+            kb,
+            HashMap::from([("a".to_owned(), ka.verifying_key())]),
+            qb.state_path(),
+            b.join("nonces.json"),
+        )?;
+        let log_a = a.join("audit.jsonl");
+        let log_b = b.join("audit.jsonl");
+        let sink_a = JsonlHashChainSink::open(&log_a).await?;
+        let sink_b = JsonlHashChainSink::open(&log_b).await?;
+        let session = signer_a.begin(None, &sink_a, "http").await?;
+        let token = signer_a.issue(&session)?;
+        let migrated = signer_b.begin(Some(token.clone()), &sink_b, "http").await?;
+        assert_eq!(migrated.session_id, session.session_id);
+        assert!(matches!(
+            signer_b.begin(Some(token), &sink_b, "http").await,
+            Err(DeadboltError::HandoffReplayDetected(_))
+        ));
+        verify_audit_logs(&[log_a, log_b]).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn verifies_signatures_ttl_target_and_persistent_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let lock_path = dir.path().join("ce_usage.json");
+        let _quota = QuotaManager::open(&lock_path, QuotaMode::Community)?;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let now = Utc::now();
+        let mut token = SessionHandoffToken {
+            jti: Uuid::now_v7(),
+            session_id: Uuid::now_v7(),
+            agent_id: "agent".to_owned(),
+            last_session_seq: 42,
+            last_event_hash: "0".repeat(64),
+            source_node_id: "source".to_owned(),
+            target_node_id: Some("destination".to_owned()),
+            issued_at: now,
+            expires_at: now + Duration::seconds(30),
+            signature_hex: String::new(),
+        };
+        token.sign(&key)?;
+        let verifier = HandoffVerifier::new(
+            "destination".to_owned(),
+            HashMap::from([("source".to_owned(), key.verifying_key())]),
+            &lock_path,
+            dir.path().join("nonces.json"),
+        )?;
+        let mut tampered = token.clone();
+        tampered.agent_id = "other".to_owned();
+        assert!(matches!(
+            verifier.verify_at(&tampered, now),
+            Err(DeadboltError::InvalidSessionToken(_))
+        ));
+        assert!(matches!(
+            verifier.verify_at(&token, now + Duration::seconds(31)),
+            Err(DeadboltError::InvalidSessionToken(_))
+        ));
+        let mut wrong_target = token.clone();
+        wrong_target.target_node_id = Some("other".to_owned());
+        wrong_target.sign(&key)?;
+        assert!(matches!(
+            verifier.verify_at(&wrong_target, now),
+            Err(DeadboltError::InvalidSessionToken(_))
+        ));
+        let mut long_lived = token.clone();
+        long_lived.expires_at = now + Duration::seconds(31);
+        long_lived.sign(&key)?;
+        assert!(matches!(
+            verifier.verify_at(&long_lived, now),
+            Err(DeadboltError::InvalidSessionToken(_))
+        ));
+        verifier.verify_and_consume(&token)?;
+        assert!(matches!(
+            verifier.verify_at(&token, now),
+            Err(DeadboltError::HandoffReplayDetected(_))
+        ));
+        let restarted = HandoffVerifier::new(
+            "destination".to_owned(),
+            HashMap::from([("source".to_owned(), key.verifying_key())]),
+            &lock_path,
+            dir.path().join("nonces.json"),
+        )?;
+        assert!(matches!(
+            restarted.verify_at(&token, now),
+            Err(DeadboltError::HandoffReplayDetected(_))
+        ));
+        Ok(())
+    }
+}

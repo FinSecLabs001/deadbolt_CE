@@ -1,0 +1,217 @@
+use chrono::{DateTime, Utc};
+use jsonschema::Validator;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::error::DeadboltError;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct CanonicalIntent {
+    pub request_id: Uuid,
+    pub timestamp: DateTime<Utc>,
+    pub actor: String,
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    pub action: String,
+    pub resource: String,
+    pub parameters: Value,
+    pub raw_context_hash: String,
+}
+
+impl CanonicalIntent {
+    /// Builds telemetry from the evaluated request, before outbound mutation.
+    pub fn shadow_telemetry(&self, http_method: Option<&str>, url_path: Option<&str>) -> Value {
+        self.shadow_telemetry_with_allowlist(http_method, url_path, &[])
+    }
+
+    /// Includes literal string and boolean values only for explicitly allowed JSON pointers.
+    pub fn shadow_telemetry_with_allowlist(
+        &self,
+        http_method: Option<&str>,
+        url_path: Option<&str>,
+        allowlist: &[String],
+    ) -> Value {
+        serde_json::json!({
+            "tool_name": self.tool_name,
+            "protocol": self.protocol,
+            "http_method": http_method,
+            "url_path": url_path,
+            "args": crate::telemetry::argument_shapes(&self.parameters, allowlist),
+        })
+    }
+
+    pub fn canonicalize(
+        mut self,
+        parameters_schema: Option<&Validator>,
+    ) -> Result<Self, DeadboltError> {
+        self.resource = canonicalize_resource_path(&self.resource)?;
+
+        if let Some(schema) = parameters_schema
+            && let Err(validation_error) = schema.validate(&self.parameters)
+        {
+            return Err(DeadboltError::JsonSchemaValidation(
+                validation_error.to_string(),
+            ));
+        }
+
+        Ok(self)
+    }
+}
+
+fn canonicalize_resource_path(resource: &str) -> Result<String, DeadboltError> {
+    let decoded = percent_decode(resource)?;
+    if decoded.contains('%') {
+        return Err(DeadboltError::PathCanonicalization(
+            "ambiguous nested URL encoding is not permitted".to_owned(),
+        ));
+    }
+
+    let path = decoded.replace('\\', "/");
+    if path.contains('\0') {
+        return Err(DeadboltError::PathCanonicalization(
+            "resource path contains a null byte".to_owned(),
+        ));
+    }
+
+    let absolute = path.starts_with('/');
+    let mut components = Vec::new();
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                return Err(DeadboltError::PathCanonicalization(
+                    "parent-directory traversal is not permitted".to_owned(),
+                ));
+            }
+            value => components.push(value),
+        }
+    }
+
+    let normalized = components.join("/");
+    if absolute {
+        Ok(format!("/{normalized}"))
+    } else {
+        Ok(normalized)
+    }
+}
+
+fn percent_decode(input: &str) -> Result<String, DeadboltError> {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err(DeadboltError::PathCanonicalization(
+                    "incomplete percent-encoded character".to_owned(),
+                ));
+            }
+
+            let high = hex_nibble(bytes[index + 1]);
+            let low = hex_nibble(bytes[index + 2]);
+            match (high, low) {
+                (Some(high), Some(low)) => decoded.push((high << 4) | low),
+                _ => {
+                    return Err(DeadboltError::PathCanonicalization(
+                        "invalid percent-encoded character".to_owned(),
+                    ));
+                }
+            }
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+
+    String::from_utf8(decoded).map_err(|error| {
+        DeadboltError::PathCanonicalization(format!(
+            "percent-decoded resource path is not valid UTF-8: {error}"
+        ))
+    })
+}
+
+fn hex_nibble(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use jsonschema::validator_for;
+    use serde_json::{Value, json};
+    use uuid::Uuid;
+
+    use super::CanonicalIntent;
+    use crate::error::DeadboltError;
+
+    fn intent(resource: &str, parameters: Value) -> CanonicalIntent {
+        CanonicalIntent {
+            request_id: Uuid::nil(),
+            timestamp: Utc::now(),
+            actor: "test-actor".to_owned(),
+            protocol: "test".to_owned(),
+            tool_name: None,
+            action: "read".to_owned(),
+            resource: resource.to_owned(),
+            parameters,
+            raw_context_hash: String::new(),
+        }
+    }
+
+    #[test]
+    fn rejects_url_encoded_parent_traversal() {
+        let result = intent("%2e%2e/secret", Value::Null).canonicalize(None);
+
+        assert!(matches!(
+            result,
+            Err(DeadboltError::PathCanonicalization(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_absolute_path_traversal() {
+        let result = intent("/var/data/../../etc/shadow", Value::Null).canonicalize(None);
+
+        assert!(matches!(
+            result,
+            Err(DeadboltError::PathCanonicalization(_))
+        ));
+    }
+
+    #[test]
+    fn normalizes_current_directory_segments() -> Result<(), Box<dyn std::error::Error>> {
+        let canonical = intent("./var//data/./record", Value::Null).canonicalize(None)?;
+
+        assert_eq!(canonical.resource, "var/data/record");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_parameters_that_do_not_match_schema() -> Result<(), Box<dyn std::error::Error>> {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "count": { "type": "integer" }
+            },
+            "required": ["count"],
+            "additionalProperties": false
+        });
+        let validator = validator_for(&schema)?;
+        let result = intent("data/item", json!({ "count": "many" })).canonicalize(Some(&validator));
+
+        assert!(matches!(
+            result,
+            Err(DeadboltError::JsonSchemaValidation(_))
+        ));
+        Ok(())
+    }
+}

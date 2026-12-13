@@ -1,0 +1,708 @@
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use async_trait::async_trait;
+use axum::{
+    Router,
+    body::Body,
+    extract::{State, connect_info::ConnectInfo},
+    http::{HeaderValue, Request, StatusCode},
+    response::IntoResponse,
+    routing::any,
+};
+use deadbolt_core::{
+    AuditSink, CanonicalIntent, DeadboltError, EnforcementMode, JsonlHashChainSink, NodeSigner,
+    PolicyDecision, PolicyEvaluator, QuotaManager, QuotaMode, RegoEvaluator, RequestMutator,
+    SecretBroker, SessionHandoffToken, verify_audit_log, verify_audit_logs,
+};
+use deadbolt_http::{HttpProxyConfig, HttpReverseProxy, SecretHeaderMapping};
+use ed25519_dalek::SigningKey;
+use reqwest::Url;
+use secrecy::SecretString;
+use tokio::{net::TcpListener, sync::oneshot};
+use tower::ServiceExt;
+
+struct TestMutator {
+    calls: AtomicUsize,
+    fail: bool,
+}
+
+#[async_trait]
+impl RequestMutator for TestMutator {
+    async fn mutate_mcp_call(
+        &self,
+        _params: &mut serde_json::Value,
+        _meta: &serde_json::Value,
+    ) -> Result<(), DeadboltError> {
+        Err(DeadboltError::HttpProxy("unexpected MCP call".to_owned()))
+    }
+
+    async fn mutate_http_request(
+        &self,
+        headers: &mut axum::http::HeaderMap,
+        meta: &serde_json::Value,
+    ) -> Result<(), DeadboltError> {
+        assert_eq!(meta["decision"], "shadow_deny");
+        assert_eq!(meta["rule_id"], "deadbolt.authz.allow");
+        assert!(meta["reason"].as_str().is_some());
+        assert!(meta["request_id"].as_str().is_some());
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            return Err(DeadboltError::HttpProxy("mutation failed".to_owned()));
+        }
+        headers.insert("authorization", HeaderValue::from_static("Bearer mutated"));
+        Ok(())
+    }
+}
+
+struct SanitizingMutator {
+    stage: Arc<AtomicUsize>,
+    fail: bool,
+}
+
+#[async_trait]
+impl RequestMutator for SanitizingMutator {
+    async fn sanitize_http_request(
+        &self,
+        headers: &mut axum::http::HeaderMap,
+    ) -> Result<(), DeadboltError> {
+        self.stage.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            return Err(DeadboltError::HttpProxy("sanitization failed".to_owned()));
+        }
+        headers.remove("x-spoofed");
+        Ok(())
+    }
+
+    async fn mutate_mcp_call(
+        &self,
+        _params: &mut serde_json::Value,
+        _meta: &serde_json::Value,
+    ) -> Result<(), DeadboltError> {
+        Err(DeadboltError::HttpProxy("unexpected MCP call".to_owned()))
+    }
+
+    async fn mutate_http_request(
+        &self,
+        headers: &mut axum::http::HeaderMap,
+        _meta: &serde_json::Value,
+    ) -> Result<(), DeadboltError> {
+        assert!(headers.get("x-spoofed").is_none());
+        assert_eq!(self.stage.load(Ordering::SeqCst), 2);
+        self.stage.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct StagedEvaluator {
+    stage: Arc<AtomicUsize>,
+    inner: RegoEvaluator,
+}
+
+#[async_trait]
+impl PolicyEvaluator for StagedEvaluator {
+    async fn evaluate(&self, intent: &CanonicalIntent) -> Result<PolicyDecision, DeadboltError> {
+        assert_eq!(self.stage.load(Ordering::SeqCst), 1);
+        self.stage.fetch_add(1, Ordering::SeqCst);
+        self.inner.evaluate(intent).await
+    }
+
+    fn shadow_mode(&self) -> bool {
+        self.inner.shadow_mode()
+    }
+}
+
+#[derive(Clone)]
+struct UpstreamState {
+    requests: Arc<AtomicUsize>,
+    expected_authorization: HeaderValue,
+}
+
+struct TestSecretBroker {
+    expected_name: String,
+    token: String,
+}
+
+#[async_trait]
+impl SecretBroker for TestSecretBroker {
+    async fn resolve(&self, secret_name: &str) -> Result<SecretString, DeadboltError> {
+        if secret_name != self.expected_name {
+            return Err(DeadboltError::SecretResolution(
+                "test broker received an unexpected secret name".to_owned(),
+            ));
+        }
+        Ok(SecretString::from(self.token.clone()))
+    }
+}
+
+async fn mock_upstream(
+    State(state): State<UpstreamState>,
+    request: Request<Body>,
+) -> impl IntoResponse {
+    state.requests.fetch_add(1, Ordering::SeqCst);
+    if request.headers().get("authorization") == Some(&state.expected_authorization) {
+        (
+            StatusCode::OK,
+            [("x-upstream-result", "received-token")],
+            "upstream response",
+        )
+            .into_response()
+    } else {
+        (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response()
+    }
+}
+
+#[tokio::test]
+async fn migrates_signed_session_between_http_nodes() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    let qa = QuotaManager::open(a.join("ce_usage.json"), QuotaMode::Community)?;
+    let qb = QuotaManager::open(b.join("ce_usage.json"), QuotaMode::Community)?;
+    let key_a = SigningKey::from_bytes(&[11; 32]);
+    let key_b = SigningKey::from_bytes(&[12; 32]);
+    let signer_a = Arc::new(NodeSigner::new(
+        "node-a".to_owned(),
+        key_a.clone(),
+        HashMap::new(),
+        qa.state_path(),
+        a.join("nonces.json"),
+    )?);
+    let signer_b = Arc::new(NodeSigner::new(
+        "node-b".to_owned(),
+        key_b,
+        HashMap::from([("node-a".to_owned(), key_a.verifying_key())]),
+        qb.state_path(),
+        b.join("nonces.json"),
+    )?);
+    let address: SocketAddr = "127.0.0.1:0".parse()?;
+    let upstream_listener = TcpListener::bind(address).await?;
+    let upstream_address = upstream_listener.local_addr()?;
+    let upstream_router = Router::new().fallback(any(|headers: axum::http::HeaderMap| async move {
+        axum::Json(serde_json::json!({
+            "session": headers.get("x-deadbolt-session-id").and_then(|value| value.to_str().ok()),
+            "agent": headers.get("x-deadbolt-agent-id").and_then(|value| value.to_str().ok()),
+            "token_present": headers.contains_key("x-deadbolt-session-token")
+        }))
+    }));
+    let (upstream_stop, upstream_signal) = oneshot::channel::<()>();
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(upstream_listener, upstream_router)
+            .with_graceful_shutdown(async {
+                let _ = upstream_signal.await;
+            })
+            .await
+    });
+    let policy = Arc::new(RegoEvaluator::new(
+        include_str!("../../../policies/default.rego"),
+        EnforcementMode::Enforce,
+    ));
+    let broker = Arc::new(TestSecretBroker {
+        expected_name: "token".to_owned(),
+        token: "secret".to_owned(),
+    });
+    let log_a = a.join("audit.jsonl");
+    let log_b = b.join("audit.jsonl");
+    let config = HttpProxyConfig {
+        upstream_url: Url::parse(&format!("http://{upstream_address}"))?,
+        bind_address: address,
+        max_body_bytes: 4096,
+        upstream_secret_header: SecretHeaderMapping::new("token", "authorization", "Bearer ")?,
+        allowed_private_hosts: vec!["127.0.0.1".to_owned()],
+    };
+    let proxy_a = HttpReverseProxy::new(
+        config.clone(),
+        policy.clone(),
+        Arc::new(JsonlHashChainSink::open(&log_a).await?),
+        broker.clone(),
+    )?
+    .with_quota(qa)
+    .with_node_signer(signer_a);
+    let proxy_b = HttpReverseProxy::new(
+        config,
+        policy,
+        Arc::new(JsonlHashChainSink::open(&log_b).await?),
+        broker,
+    )?
+    .with_quota(qb)
+    .with_node_signer(signer_b);
+    let listener_a = TcpListener::bind(address).await?;
+    let listener_b = TcpListener::bind(address).await?;
+    let addr_a = listener_a.local_addr()?;
+    let addr_b = listener_b.local_addr()?;
+    let (stop_a, signal_a) = oneshot::channel::<()>();
+    let (stop_b, signal_b) = oneshot::channel::<()>();
+    let task_a = tokio::spawn(async move {
+        axum::serve(
+            listener_a,
+            proxy_a
+                .router()
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = signal_a.await;
+        })
+        .await
+    });
+    let task_b = tokio::spawn(async move {
+        axum::serve(
+            listener_b,
+            proxy_b
+                .router()
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = signal_b.await;
+        })
+        .await
+    });
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let response_a = client.get(format!("http://{addr_a}/safe")).send().await?;
+    assert_eq!(response_a.status(), StatusCode::OK);
+    let token_a = response_a
+        .headers()
+        .get("x-deadbolt-session-token")
+        .ok_or("missing source token")?
+        .to_str()?
+        .to_owned();
+    let source: SessionHandoffToken = serde_json::from_str(&token_a)?;
+    let body_a: serde_json::Value = serde_json::from_str(&response_a.text().await?)?;
+    assert_eq!(body_a["session"], source.session_id.to_string());
+    assert_eq!(body_a["agent"], source.agent_id);
+    assert_eq!(body_a["token_present"], false);
+    let response_b = client
+        .get(format!("http://{addr_b}/safe"))
+        .header("x-deadbolt-session-token", &token_a)
+        .send()
+        .await?;
+    assert_eq!(response_b.status(), StatusCode::OK);
+    let token_b: SessionHandoffToken = serde_json::from_str(
+        response_b
+            .headers()
+            .get("x-deadbolt-session-token")
+            .ok_or("missing destination token")?
+            .to_str()?,
+    )?;
+    assert_eq!(token_b.session_id, source.session_id);
+    assert_eq!(token_b.source_node_id, "node-b");
+    assert!(token_b.last_session_seq > source.last_session_seq);
+    let replay = client
+        .get(format!("http://{addr_b}/safe"))
+        .header("x-deadbolt-session-token", &token_a)
+        .send()
+        .await?;
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        tokio::fs::read_to_string(&log_b)
+            .await?
+            .contains("SESSION_MIGRATED")
+    );
+    verify_audit_logs(&[log_a, log_b]).await?;
+    let _ = stop_a.send(());
+    let _ = stop_b.send(());
+    let _ = upstream_stop.send(());
+    task_a.await??;
+    task_b.await??;
+    upstream_task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn proxy_blocks_private_targets_and_limits_distinct_http_sessions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let quota = QuotaManager::open(directory.path().join("usage.json"), QuotaMode::Community)?;
+    let policy = Arc::new(RegoEvaluator::new(
+        include_str!("../../../policies/default.rego"),
+        EnforcementMode::Enforce,
+    ));
+    let audit = Arc::new(JsonlHashChainSink::open(directory.path().join("audit.jsonl")).await?);
+    let broker = Arc::new(TestSecretBroker {
+        expected_name: "token".to_owned(),
+        token: "secret".to_owned(),
+    });
+    for (index, host) in ["169.254.169.254", "10.0.0.1"].iter().enumerate() {
+        let config = HttpProxyConfig {
+            upstream_url: Url::parse(&format!("http://{host}"))?,
+            bind_address: "127.0.0.1:0".parse()?,
+            max_body_bytes: 4096,
+            upstream_secret_header: SecretHeaderMapping::new("token", "authorization", "Bearer ")?,
+            allowed_private_hosts: vec![],
+        };
+        let router = HttpReverseProxy::new(config, policy.clone(), audit.clone(), broker.clone())?
+            .with_quota(quota.clone())
+            .router();
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/safe")
+                    .header("x-deadbolt-session-id", format!("session-{index}"))
+                    .extension(ConnectInfo(SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        1234,
+                    )))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let response_body = axum::body::to_bytes(response.into_body(), 4096).await?;
+        assert!(std::str::from_utf8(&response_body)?.contains("upstream_address_rejected"));
+        if index == 1 {
+            assert_eq!(quota.active_sessions.load(Ordering::SeqCst), 1);
+            for octet in [2, 3] {
+                let response = router
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/safe")
+                            .header("x-deadbolt-session-id", "session-0")
+                            .extension(ConnectInfo(SocketAddr::new(
+                                IpAddr::V4(Ipv4Addr::new(127, 0, 0, octet)),
+                                1234,
+                            )))
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            }
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/safe")
+                        .header("x-deadbolt-session-id", "session-0")
+                        .extension(ConnectInfo(SocketAddr::new(
+                            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 4)),
+                            1234,
+                        )))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .uri("/safe")
+                        .header("x-deadbolt-session-token", "unverified")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn forwards_get_with_secret_and_blocks_delete() -> Result<(), Box<dyn std::error::Error>> {
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let upstream_listener = TcpListener::bind(address).await?;
+    let upstream_address = upstream_listener.local_addr()?;
+    let token = uuid::Uuid::new_v4().to_string();
+    let expected_authorization = HeaderValue::from_str(&format!("Bearer {token}"))?;
+    let upstream_state = UpstreamState {
+        requests: Arc::new(AtomicUsize::new(0)),
+        expected_authorization,
+    };
+    let upstream_requests = Arc::clone(&upstream_state.requests);
+    let upstream_router = Router::new()
+        .fallback(any(mock_upstream))
+        .with_state(upstream_state);
+    let (upstream_shutdown, upstream_shutdown_signal) = oneshot::channel::<()>();
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(upstream_listener, upstream_router)
+            .with_graceful_shutdown(async {
+                let _ = upstream_shutdown_signal.await;
+            })
+            .await
+    });
+
+    let proxy_listener = TcpListener::bind(address).await?;
+    let proxy_address = proxy_listener.local_addr()?;
+    let directory = tempfile::tempdir()?;
+    let audit_path = directory.path().join("http-audit.jsonl");
+    let config = HttpProxyConfig {
+        upstream_url: Url::parse(&format!("http://{upstream_address}"))?,
+        bind_address: proxy_address,
+        max_body_bytes: 4096,
+        allowed_private_hosts: vec!["127.0.0.1".to_owned()],
+        upstream_secret_header: SecretHeaderMapping::new(
+            "mock-upstream-token",
+            "authorization",
+            "Bearer ",
+        )?,
+    };
+    let policy: Arc<dyn PolicyEvaluator> = Arc::new(RegoEvaluator::new(
+        include_str!("../../../policies/default.rego"),
+        EnforcementMode::Enforce,
+    ));
+    let audit_sink: Arc<dyn AuditSink> = Arc::new(JsonlHashChainSink::open(&audit_path).await?);
+    let secret_broker: Arc<dyn SecretBroker> = Arc::new(TestSecretBroker {
+        expected_name: config.upstream_secret_header.secret_name.clone(),
+        token,
+    });
+    let proxy = HttpReverseProxy::new(config, policy, audit_sink, secret_broker)?;
+    let tower_denial = proxy
+        .router()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/resource")
+                .body(Body::empty())?,
+        )
+        .await;
+    let tower_denial = match tower_denial {
+        Ok(response) => response,
+        Err(never) => match never {},
+    };
+    assert_eq!(tower_denial.status(), StatusCode::FORBIDDEN);
+
+    let proxy_router = proxy.router();
+    let (proxy_shutdown, proxy_shutdown_signal) = oneshot::channel::<()>();
+    let proxy_task = tokio::spawn(async move {
+        axum::serve(proxy_listener, proxy_router)
+            .with_graceful_shutdown(async {
+                let _ = proxy_shutdown_signal.await;
+            })
+            .await
+    });
+
+    let client = reqwest::Client::new();
+    let get_response = client
+        .get(format!("http://{proxy_address}/resource?filter=visible"))
+        .send()
+        .await?;
+    assert_eq!(get_response.status(), StatusCode::OK);
+    assert_eq!(
+        get_response
+            .headers()
+            .get("x-upstream-result")
+            .and_then(|value| value.to_str().ok()),
+        Some("received-token")
+    );
+    assert_eq!(get_response.text().await?, "upstream response");
+
+    let delete_response = client
+        .delete(format!("http://{proxy_address}/resource"))
+        .send()
+        .await?;
+    assert_eq!(delete_response.status(), StatusCode::FORBIDDEN);
+    let denial: serde_json::Value = delete_response.json().await?;
+    assert_eq!(denial["error"], "policy_denied");
+    assert_eq!(denial["rule_id"], "deadbolt.authz.allow");
+    assert!(denial["request_id"].as_str().is_some());
+    assert_eq!(upstream_requests.load(Ordering::SeqCst), 1);
+    verify_audit_log(&audit_path).await?;
+
+    if proxy_shutdown.send(()).is_err() {
+        return Err("proxy server stopped before shutdown".into());
+    }
+    if upstream_shutdown.send(()).is_err() {
+        return Err("upstream server stopped before shutdown".into());
+    }
+    proxy_task.await??;
+    upstream_task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mutates_shadow_request_and_fails_closed_on_error() -> Result<(), Box<dyn std::error::Error>>
+{
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let listener = TcpListener::bind(address).await?;
+    let upstream_address = listener.local_addr()?;
+    let upstream_state = UpstreamState {
+        requests: Arc::new(AtomicUsize::new(0)),
+        expected_authorization: HeaderValue::from_static("Bearer mutated"),
+    };
+    let requests = upstream_state.requests.clone();
+    let router = Router::new()
+        .fallback(any(mock_upstream))
+        .with_state(upstream_state);
+    let (shutdown, signal) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = signal.await;
+            })
+            .await
+    });
+    let directory = tempfile::tempdir()?;
+    let audit_path = directory.path().join("audit.jsonl");
+    let config = HttpProxyConfig {
+        upstream_url: Url::parse(&format!("http://{upstream_address}"))?,
+        bind_address: address,
+        max_body_bytes: 4096,
+        allowed_private_hosts: vec!["127.0.0.1".to_owned()],
+        upstream_secret_header: SecretHeaderMapping::new("token", "authorization", "Bearer ")?,
+    };
+    let policy = Arc::new(RegoEvaluator::new(
+        include_str!("../../../policies/default.rego"),
+        EnforcementMode::Shadow,
+    ));
+    let audit = Arc::new(JsonlHashChainSink::open(&audit_path).await?);
+    let broker = Arc::new(TestSecretBroker {
+        expected_name: "token".to_owned(),
+        token: "original".to_owned(),
+    });
+    let mutator = Arc::new(TestMutator {
+        calls: AtomicUsize::new(0),
+        fail: false,
+    });
+    let proxy = HttpReverseProxy::new(
+        config.clone(),
+        policy.clone(),
+        audit.clone(),
+        broker.clone(),
+    )?
+    .with_request_mutator(mutator.clone());
+    let request = Request::builder()
+        .method("DELETE")
+        .uri("/resource")
+        .body(Body::empty())?;
+    let response = proxy.router().oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(mutator.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+    let failing = Arc::new(TestMutator {
+        calls: AtomicUsize::new(0),
+        fail: true,
+    });
+    let proxy = HttpReverseProxy::new(config.clone(), policy, audit.clone(), broker.clone())?
+        .with_request_mutator(failing.clone());
+    let request = Request::builder()
+        .method("DELETE")
+        .uri("/resource")
+        .body(Body::empty())?;
+    let response = proxy.router().oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(failing.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    let enforce = Arc::new(RegoEvaluator::new(
+        include_str!("../../../policies/default.rego"),
+        EnforcementMode::Enforce,
+    ));
+    let denied_mutator = Arc::new(TestMutator {
+        calls: AtomicUsize::new(0),
+        fail: false,
+    });
+    let proxy = HttpReverseProxy::new(config, enforce, audit, broker)?
+        .with_request_mutator(denied_mutator.clone());
+    let request = Request::builder()
+        .method("DELETE")
+        .uri("/resource")
+        .body(Body::empty())?;
+    let response = proxy.router().oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(denied_mutator.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    verify_audit_log(&audit_path).await?;
+    shutdown
+        .send(())
+        .map_err(|_| "upstream stopped before shutdown")?;
+    task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sanitizes_headers_and_records_shadow_telemetry() -> Result<(), Box<dyn std::error::Error>>
+{
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let listener = TcpListener::bind(address).await?;
+    let upstream_address = listener.local_addr()?;
+    let router = Router::new().fallback(any(|request: Request<Body>| async move {
+        assert!(request.headers().get("x-spoofed").is_none());
+        StatusCode::OK
+    }));
+    let (shutdown, signal) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = signal.await;
+            })
+            .await
+    });
+    let directory = tempfile::tempdir()?;
+    let audit_path = directory.path().join("audit.jsonl");
+    let audit = Arc::new(JsonlHashChainSink::open(&audit_path).await?);
+    let config = HttpProxyConfig {
+        upstream_url: Url::parse(&format!("http://{upstream_address}"))?,
+        bind_address: address,
+        max_body_bytes: 4096,
+        allowed_private_hosts: vec!["127.0.0.1".to_owned()],
+        upstream_secret_header: SecretHeaderMapping::new("token", "authorization", "Bearer ")?,
+    };
+    let broker = Arc::new(TestSecretBroker {
+        expected_name: "token".to_owned(),
+        token: "secret".to_owned(),
+    });
+    for (mode, method, fail, expected_status) in [
+        (EnforcementMode::Shadow, "GET", false, StatusCode::OK),
+        (EnforcementMode::Shadow, "DELETE", false, StatusCode::OK),
+        (EnforcementMode::Enforce, "GET", false, StatusCode::OK),
+        (
+            EnforcementMode::Shadow,
+            "GET",
+            true,
+            StatusCode::BAD_GATEWAY,
+        ),
+    ] {
+        let stage = Arc::new(AtomicUsize::new(0));
+        let policy = Arc::new(StagedEvaluator {
+            stage: stage.clone(),
+            inner: RegoEvaluator::new(include_str!("../../../policies/default.rego"), mode),
+        });
+        let proxy = HttpReverseProxy::new(config.clone(), policy, audit.clone(), broker.clone())?
+            .with_shadow_value_allowlist(vec!["/label".to_owned(), "/token".to_owned()])
+            .with_request_mutator(Arc::new(SanitizingMutator {
+                stage: stage.clone(),
+                fail,
+            }));
+        let request = Request::builder()
+            .method(method)
+            .uri("/resource?not=in-telemetry")
+            .header("x-spoofed", "untrusted")
+            .body(Body::from(
+                r#"{"value":7,"label":"approved","token":"hidden"}"#,
+            ))?;
+        let response = proxy.router().oneshot(request).await?;
+        assert_eq!(response.status(), expected_status);
+        assert_eq!(stage.load(Ordering::SeqCst), if fail { 1 } else { 3 });
+    }
+    let entries: Vec<serde_json::Value> = tokio::fs::read_to_string(&audit_path)
+        .await?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["decision"], "allow");
+    assert_eq!(entries[1]["decision"], "shadow_deny");
+    for (entry, method) in entries.iter().take(2).zip(["GET", "DELETE"]) {
+        assert_eq!(
+            entry["shadow_telemetry"],
+            serde_json::json!({
+                "tool_name":null, "protocol":"http", "http_method":method,
+                "url_path":"/resource", "args":{
+                    "":{"type":"object"},
+                    "/value":{"type":"number","value":7},
+                    "/label":{"type":"string","byte_length":8,"value":"approved"}
+                }
+            })
+        );
+    }
+    assert!(entries[2].get("shadow_telemetry").is_none());
+    verify_audit_log(&audit_path).await?;
+    shutdown
+        .send(())
+        .map_err(|_| "upstream stopped before shutdown")?;
+    task.await??;
+    Ok(())
+}

@@ -1,0 +1,268 @@
+use async_trait::async_trait;
+use regorus::Engine;
+use serde_json::{Value, json};
+
+use crate::error::DeadboltError;
+use crate::intent::CanonicalIntent;
+
+const ALLOW_RULE_ID: &str = "deadbolt.authz.allow";
+const POLICY_RULE_ID: &str = "deadbolt.authz";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnforcementMode {
+    Enforce,
+    Shadow,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PolicyDecision {
+    Allow { rule_id: String },
+    Deny { reason: String, rule_id: String },
+    ShadowDeny { reason: String, rule_id: String },
+}
+
+impl PolicyDecision {
+    /// Metadata passed to request mutators for an evaluated request.
+    pub fn metadata(&self, intent: &CanonicalIntent) -> Value {
+        match self {
+            Self::Allow { rule_id } => json!({
+                "decision": "allow", "rule_id": rule_id, "request_id": intent.request_id,
+            }),
+            Self::Deny { reason, rule_id } => json!({
+                "decision": "deny", "rule_id": rule_id, "reason": reason,
+                "request_id": intent.request_id,
+            }),
+            Self::ShadowDeny { reason, rule_id } => json!({
+                "decision": "shadow_deny", "rule_id": rule_id, "reason": reason,
+                "request_id": intent.request_id,
+            }),
+        }
+    }
+}
+
+#[async_trait]
+pub trait PolicyEvaluator: Send + Sync {
+    async fn evaluate(&self, intent: &CanonicalIntent) -> Result<PolicyDecision, DeadboltError>;
+
+    async fn evaluate_with_metadata(
+        &self,
+        intent: &CanonicalIntent,
+    ) -> Result<(PolicyDecision, Value), DeadboltError> {
+        let decision = self.evaluate(intent).await?;
+        let metadata = decision.metadata(intent);
+        Ok((decision, metadata))
+    }
+
+    fn shadow_mode(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RegoEvaluator {
+    policy_source: String,
+    mode: EnforcementMode,
+}
+
+impl RegoEvaluator {
+    pub fn new(policy_source: impl Into<String>, mode: EnforcementMode) -> Self {
+        Self {
+            policy_source: policy_source.into(),
+            mode,
+        }
+    }
+
+    fn deny(&self, reason: impl Into<String>, rule_id: impl Into<String>) -> PolicyDecision {
+        let reason = reason.into();
+        let rule_id = rule_id.into();
+        match self.mode {
+            EnforcementMode::Enforce => PolicyDecision::Deny { reason, rule_id },
+            EnforcementMode::Shadow => PolicyDecision::ShadowDeny { reason, rule_id },
+        }
+    }
+}
+
+#[async_trait]
+impl PolicyEvaluator for RegoEvaluator {
+    fn shadow_mode(&self) -> bool {
+        self.mode == EnforcementMode::Shadow
+    }
+
+    async fn evaluate(&self, intent: &CanonicalIntent) -> Result<PolicyDecision, DeadboltError> {
+        self.evaluate_with_metadata(intent)
+            .await
+            .map(|(decision, _)| decision)
+    }
+
+    async fn evaluate_with_metadata(
+        &self,
+        intent: &CanonicalIntent,
+    ) -> Result<(PolicyDecision, Value), DeadboltError> {
+        let mut engine = Engine::new();
+        let imports_rego_v1 = self.policy_source.lines().any(|line| {
+            line.split('#')
+                .next()
+                .is_some_and(|code| code.trim() == "import rego.v1")
+        });
+        engine.set_rego_v1(!imports_rego_v1);
+
+        if let Err(error) = engine.add_policy(
+            "deadbolt_policy.rego".to_owned(),
+            self.policy_source.clone(),
+        ) {
+            let decision = self.deny(
+                format!("policy could not be loaded: {error}"),
+                POLICY_RULE_ID,
+            );
+            let metadata = decision.metadata(intent);
+            return Ok((decision, metadata));
+        }
+
+        engine.set_input(regorus::Value::from(json!({
+            "request_id": intent.request_id.to_string(),
+            "timestamp": intent.timestamp.to_rfc3339(),
+            "actor": intent.actor,
+            "protocol": intent.protocol,
+            "tool_name": intent.tool_name,
+            "action": intent.action,
+            "resource": intent.resource,
+            "parameters": intent.parameters,
+            "raw_context_hash": intent.raw_context_hash,
+        })));
+
+        let decision = match engine.eval_bool_query("data.deadbolt.authz.allow".to_owned(), false) {
+            Ok(true) => PolicyDecision::Allow {
+                rule_id: ALLOW_RULE_ID.to_owned(),
+            },
+            Ok(false) => self.deny("policy evaluation returned false", ALLOW_RULE_ID),
+            Err(error) => self.deny(
+                format!("policy evaluation failed or was undefined: {error}"),
+                ALLOW_RULE_ID,
+            ),
+        };
+        let mut metadata = decision.metadata(intent);
+        if matches!(decision, PolicyDecision::Allow { .. }) {
+            let results = engine
+                .eval_query(
+                    "data.deadbolt.authz.allow_with_credentials".to_owned(),
+                    false,
+                )
+                .map_err(|error| {
+                    DeadboltError::RegoEvaluation(format!(
+                        "credential policy evaluation failed: {error}"
+                    ))
+                })?;
+            if let Some(result) = results.result.first() {
+                let expression = result.expressions.first().ok_or_else(|| {
+                    DeadboltError::RegoEvaluation(
+                        "credential policy result has no value".to_owned(),
+                    )
+                })?;
+                let value = serde_json::to_value(&expression.value).map_err(|error| {
+                    DeadboltError::RegoEvaluation(format!(
+                        "invalid credential policy value: {error}"
+                    ))
+                })?;
+                metadata["jit_credentials"] = value;
+            }
+        }
+        Ok((decision, metadata))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use serde_json::Value;
+    use uuid::Uuid;
+
+    use super::{EnforcementMode, PolicyDecision, PolicyEvaluator, RegoEvaluator};
+    use crate::intent::CanonicalIntent;
+
+    const DEFAULT_POLICY: &str = include_str!("../../../policies/default.rego");
+
+    fn intent(action: &str, resource: &str) -> CanonicalIntent {
+        CanonicalIntent {
+            request_id: Uuid::nil(),
+            timestamp: Utc::now(),
+            actor: "test-actor".to_owned(),
+            protocol: "test".to_owned(),
+            tool_name: None,
+            action: action.to_owned(),
+            resource: resource.to_owned(),
+            parameters: Value::Null,
+            raw_context_hash: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn broken_rego_fails_closed() {
+        let evaluator = RegoEvaluator::new(
+            "package deadbolt.authz\nallow if {",
+            EnforcementMode::Enforce,
+        );
+
+        let decision = evaluator.evaluate(&intent("read", "data/file")).await;
+
+        assert!(matches!(decision, Ok(PolicyDecision::Deny { .. })));
+    }
+
+    #[tokio::test]
+    async fn rego_v1_import_is_accepted() {
+        let evaluator = RegoEvaluator::new(
+            "package deadbolt.authz\nimport rego.v1\nallow if { true }\n",
+            EnforcementMode::Enforce,
+        );
+        let decision = evaluator.evaluate(&intent("read", "safe")).await;
+        assert!(matches!(decision, Ok(PolicyDecision::Allow { .. })));
+    }
+
+    #[tokio::test]
+    async fn undefined_allow_rule_fails_closed() {
+        let evaluator = RegoEvaluator::new("package deadbolt.authz", EnforcementMode::Enforce);
+
+        let decision = evaluator.evaluate(&intent("read", "data/file")).await;
+
+        assert!(matches!(decision, Ok(PolicyDecision::Deny { .. })));
+    }
+
+    #[tokio::test]
+    async fn destructive_actions_are_denied_by_default_policy() {
+        let evaluator = RegoEvaluator::new(DEFAULT_POLICY, EnforcementMode::Enforce);
+
+        for action in ["delete", "drop", "exec", "write", "rm"] {
+            let decision = evaluator.evaluate(&intent(action, "data/file")).await;
+
+            assert!(matches!(decision, Ok(PolicyDecision::Deny { .. })));
+        }
+    }
+
+    #[tokio::test]
+    async fn sensitive_paths_are_denied_by_default_policy() {
+        let evaluator = RegoEvaluator::new(DEFAULT_POLICY, EnforcementMode::Enforce);
+
+        for resource in ["app/.env", "home/.ssh/config", "/etc/passwd", "keys/id_rsa"] {
+            let decision = evaluator.evaluate(&intent("read", resource)).await;
+
+            assert!(matches!(decision, Ok(PolicyDecision::Deny { .. })));
+        }
+    }
+
+    #[tokio::test]
+    async fn shadow_mode_reports_denial_without_turning_it_into_allow() {
+        let evaluator = RegoEvaluator::new(DEFAULT_POLICY, EnforcementMode::Shadow);
+
+        let decision = evaluator.evaluate(&intent("write", "data/file")).await;
+
+        assert!(matches!(decision, Ok(PolicyDecision::ShadowDeny { .. })));
+    }
+
+    #[tokio::test]
+    async fn read_only_action_on_safe_path_is_allowed() {
+        let evaluator = RegoEvaluator::new(DEFAULT_POLICY, EnforcementMode::Enforce);
+
+        let decision = evaluator.evaluate(&intent("read", "data/file")).await;
+
+        assert!(matches!(decision, Ok(PolicyDecision::Allow { .. })));
+    }
+}

@@ -1,0 +1,299 @@
+mod config;
+
+use std::{error::Error, ffi::OsString, path::PathBuf, process::ExitCode, sync::Arc};
+
+use clap::{Parser, Subcommand};
+use config::{AppConfig, ConfigEnforcementMode};
+use deadbolt_core::{
+    AuditSink, EnforcementMode, EnvSecretBroker, JsonlHashChainSink, PolicyEvaluator, QuotaManager,
+    QuotaMode, RegoEvaluator, SecretBroker, verify_audit_logs,
+};
+use deadbolt_http::HttpReverseProxy;
+use deadbolt_mcp::McpStdioProxy;
+use tokio::process::Command;
+use tracing_subscriber::EnvFilter;
+
+const NOTICE_TEXT: &str = include_str!("../../NOTICE");
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "deadbolt",
+    version = concat!(
+        env!("CARGO_PKG_VERSION"),
+        "\n",
+        "Deadbolt Community Edition (Apache-2.0) — Copyright © 2026 FinSec Labs Ltd. Provided AS-IS without warranty."
+    ),
+    about = "Policy-enforced MCP and HTTP proxy"
+)]
+struct Cli {
+    /// Print the license and notice information.
+    #[arg(long)]
+    license: bool,
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Compile an AgentPolicy YAML file into validated Rego.
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommands,
+    },
+    /// Run an MCP stdio server behind the policy proxy.
+    WrapMcp {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(last = true, required = true, num_args = 1..)]
+        wrapped_command: Vec<OsString>,
+    },
+    /// Run the configured HTTP reverse proxy.
+    ProxyHttp {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Verify every entry in a JSONL audit chain.
+    VerifyAudit {
+        #[arg(long, conflicts_with = "files")]
+        file: Option<PathBuf>,
+        #[arg(required_unless_present = "file", num_args = 1..)]
+        files: Vec<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PolicyCommands {
+    /// Compile a deadbolt.policy.yaml file to Rego.
+    Compile {
+        #[arg(long = "in")]
+        input: PathBuf,
+        #[arg(long = "out")]
+        output: PathBuf,
+    },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if cli.license {
+        return print_license();
+    }
+
+    if let Err(error) = init_tracing() {
+        eprintln!("deadbolt: could not initialize JSON logging: {error}");
+        return ExitCode::FAILURE;
+    }
+
+    match execute(cli).await {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("deadbolt: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_license() -> ExitCode {
+    print!("{NOTICE_TEXT}");
+    ExitCode::SUCCESS
+}
+
+async fn execute(cli: Cli) -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
+    match cli.command.ok_or("a subcommand is required")? {
+        Commands::Policy { command } => match command {
+            PolicyCommands::Compile { input, output } => {
+                let yaml = std::fs::read_to_string(&input)?;
+                let rego = deadbolt_compiler::compile_yaml(&yaml)?;
+                std::fs::write(&output, rego)?;
+                println!("compiled {} to {}", input.display(), output.display());
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Commands::WrapMcp {
+            config: config_path,
+            wrapped_command,
+        } => {
+            let config = AppConfig::load(&config_path)?;
+            let quota = QuotaManager::open_default(QuotaMode::Community)?;
+            let node_signer = config.node_signer(&quota)?;
+            let policy_source = std::fs::read_to_string(&config.policy_path)?;
+            let policy: Arc<dyn PolicyEvaluator> = Arc::new(RegoEvaluator::new(
+                policy_source,
+                enforcement_mode(config.enforcement_mode),
+            ));
+            let audit_sink: Arc<dyn AuditSink> =
+                Arc::new(JsonlHashChainSink::open(&config.audit_log_path).await?);
+            let secret_broker: Arc<dyn SecretBroker> =
+                Arc::new(EnvSecretBroker::new(config.allowed_env_prefixes)?);
+
+            let mut command_parts = wrapped_command.into_iter();
+            let executable = command_parts
+                .next()
+                .ok_or("wrap-mcp requires a command after `--`")?;
+            let mut child_command = Command::new(executable);
+            child_command.args(command_parts);
+            McpStdioProxy::new(
+                child_command,
+                config.mcp_secret_names,
+                secret_broker,
+                policy,
+                audit_sink,
+            )
+            .with_shadow_value_allowlist(config.shadow_value_allowlist)
+            .with_allowed_roots(config.allowed_roots)
+            .with_quota(quota)
+            .with_node_signer(node_signer)
+            .run()
+            .await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::ProxyHttp {
+            config: config_path,
+        } => {
+            let config = AppConfig::load(&config_path)?;
+            let quota = QuotaManager::open_default(QuotaMode::Community)?;
+            let node_signer = config.node_signer(&quota)?;
+            let proxy_config = config.http_proxy_config()?;
+            let policy_source = std::fs::read_to_string(&config.policy_path)?;
+            let policy: Arc<dyn PolicyEvaluator> = Arc::new(RegoEvaluator::new(
+                policy_source,
+                enforcement_mode(config.enforcement_mode),
+            ));
+            let audit_sink: Arc<dyn AuditSink> =
+                Arc::new(JsonlHashChainSink::open(&config.audit_log_path).await?);
+            let secret_broker: Arc<dyn SecretBroker> =
+                Arc::new(EnvSecretBroker::new(config.allowed_env_prefixes)?);
+            let proxy = HttpReverseProxy::new(proxy_config, policy, audit_sink, secret_broker)?
+                .with_quota(quota)
+                .with_node_signer(node_signer)
+                .with_shadow_value_allowlist(config.shadow_value_allowlist);
+
+            tracing::info!("starting HTTP reverse proxy");
+            proxy.serve_with_shutdown(shutdown_signal()).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::VerifyAudit { file, mut files } => {
+            if let Some(file) = file {
+                files.push(file);
+            }
+            match verify_audit_logs(&files).await {
+                Ok(()) => {
+                    println!("verified {} audit log(s)", files.len());
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(error) => {
+                    eprintln!("audit verification failed: {error}");
+                    Ok(ExitCode::FAILURE)
+                }
+            }
+        }
+    }
+}
+
+fn enforcement_mode(mode: ConfigEnforcementMode) -> EnforcementMode {
+    mode.into()
+}
+
+fn init_tracing() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let filter = match EnvFilter::try_from_default_env() {
+        Ok(filter) => filter,
+        Err(_) => EnvFilter::new("info"),
+    };
+    tracing_subscriber::fmt()
+        .json()
+        .with_writer(std::io::stderr)
+        .with_env_filter(filter)
+        .try_init()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(%error, "could not listen for SIGINT");
+            std::future::pending::<()>().await;
+        }
+    };
+    let terminate = async {
+        match signal(SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() {
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        tracing::error!(%error, "could not listen for shutdown signal");
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, NOTICE_TEXT, PolicyCommands, print_license};
+    use clap::Parser;
+    use std::process::ExitCode;
+
+    #[test]
+    fn license_flag_parses_and_notice_contains_project_details() {
+        assert!(matches!(
+            Cli::try_parse_from(["deadbolt", "--license"]),
+            Ok(Cli { license: true, .. })
+        ));
+        assert!(print_license() == ExitCode::SUCCESS);
+        assert!(NOTICE_TEXT.contains("FinSec Labs Ltd."));
+        assert!(NOTICE_TEXT.contains("https://app.dboltsec.tech"));
+    }
+
+    #[test]
+    fn policy_compile_accepts_input_and_output_paths() {
+        assert!(matches!(
+            Cli::try_parse_from([
+                "deadbolt",
+                "policy",
+                "compile",
+                "--in",
+                "deadbolt.policy.yaml",
+                "--out",
+                "deadbolt.rego"
+            ]),
+            Ok(Cli {
+                command: Some(super::Commands::Policy {
+                    command: PolicyCommands::Compile { .. }
+                }),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn verify_audit_accepts_positional_files_and_legacy_flag() {
+        assert!(matches!(
+            Cli::try_parse_from(["deadbolt", "verify-audit", "node-a.jsonl", "node-b.jsonl"]),
+            Ok(Cli { command: Some(super::Commands::VerifyAudit { files, file: None }), .. })
+                if files.len() == 2
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["deadbolt", "verify-audit", "--file", "legacy.jsonl"]),
+            Ok(Cli {
+                command: Some(super::Commands::VerifyAudit { file: Some(_), .. }),
+                ..
+            })
+        ));
+    }
+}

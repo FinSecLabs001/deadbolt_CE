@@ -1,0 +1,543 @@
+use std::{
+    collections::HashMap,
+    fs::{self, OpenOptions},
+    io::Write,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use deadbolt_core::{DeadboltError, EnforcementMode, EnvSecretBroker, NodeSigner, QuotaManager};
+use deadbolt_http::{HttpProxyConfig, SecretHeaderMapping};
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use figment::{
+    Figment,
+    providers::{Env, Format, Toml},
+};
+use rand_core::OsRng;
+use reqwest::Url;
+use serde::Deserialize;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("configuration error: {0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Core(#[from] DeadboltError),
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigEnforcementMode {
+    #[default]
+    Enforce,
+    Shadow,
+}
+
+impl From<ConfigEnforcementMode> for EnforcementMode {
+    fn from(mode: ConfigEnforcementMode) -> Self {
+        match mode {
+            ConfigEnforcementMode::Enforce => Self::Enforce,
+            ConfigEnforcementMode::Shadow => Self::Shadow,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppConfig {
+    pub policy_path: PathBuf,
+    pub audit_log_path: PathBuf,
+    #[serde(default)]
+    pub enforcement_mode: ConfigEnforcementMode,
+    #[serde(default)]
+    pub allowed_env_prefixes: Vec<String>,
+    #[serde(default)]
+    pub mcp_secret_names: Vec<String>,
+    #[serde(default)]
+    pub shadow_value_allowlist: Vec<String>,
+    #[serde(default)]
+    pub allowed_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub http_proxy: Option<HttpProxySettings>,
+    #[serde(default)]
+    pub control_plane_url: Option<String>,
+    #[serde(default)]
+    pub node: NodeIdentityConfig,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeIdentityConfig {
+    pub node_id: Option<String>,
+    pub signing_key_hex: Option<String>,
+    #[serde(default)]
+    pub trusted_node_public_keys: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for NodeIdentityConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NodeIdentityConfig")
+            .field("node_id", &self.node_id)
+            .field(
+                "signing_key_hex",
+                &self.signing_key_hex.as_ref().map(|_| "[redacted]"),
+            )
+            .field("trusted_node_public_keys", &self.trusted_node_public_keys)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpProxySettings {
+    pub bind_address: String,
+    pub upstream_url: String,
+    pub max_body_bytes: usize,
+    pub upstream_secret_name: String,
+    pub outbound_secret_header: String,
+    pub outbound_secret_prefix: String,
+    #[serde(default)]
+    pub allowed_private_hosts: Vec<String>,
+}
+
+impl AppConfig {
+    pub fn node_signer(&self, quota: &QuotaManager) -> Result<Arc<NodeSigner>, ConfigError> {
+        let state_path = quota.state_path();
+        let directory = state_path
+            .parent()
+            .ok_or_else(|| ConfigError::Invalid("quota state has no directory".to_owned()))?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(state_path)
+            .map_err(|error| {
+                ConfigError::Invalid(format!("could not open node identity lock: {error}"))
+            })?;
+        lock.lock().map_err(|error| {
+            ConfigError::Invalid(format!("could not lock node identity: {error}"))
+        })?;
+        let node_id = match &self.node.node_id {
+            Some(id) => id.clone(),
+            None => load_or_create(
+                &directory.join("node_id"),
+                || uuid::Uuid::new_v4().to_string(),
+                false,
+            )?,
+        };
+        if node_id.trim().is_empty() {
+            return Err(ConfigError::Invalid(
+                "node.node_id must not be empty".to_owned(),
+            ));
+        }
+        let encoded_key = match &self.node.signing_key_hex {
+            Some(key) => key.clone(),
+            None => load_or_create(
+                &directory.join("node_signing.key"),
+                || hex::encode(SigningKey::generate(&mut OsRng).to_bytes()),
+                true,
+            )?,
+        };
+        let key = SigningKey::from_bytes(&decode_key(&encoded_key, "node.signing_key_hex")?);
+        let mut trusted = HashMap::new();
+        for (id, value) in &self.node.trusted_node_public_keys {
+            if id.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "trusted node ID must not be empty".to_owned(),
+                ));
+            }
+            let bytes = decode_key(value, "trusted node public key")?;
+            let public_key = VerifyingKey::from_bytes(&bytes).map_err(|error| {
+                ConfigError::Invalid(format!("invalid trusted node public key: {error}"))
+            })?;
+            trusted.insert(id.clone(), public_key);
+        }
+        Ok(Arc::new(NodeSigner::new(
+            node_id,
+            key,
+            trusted,
+            state_path,
+            directory.join("consumed_nonces.json"),
+        )?))
+    }
+
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let config_path = fs::canonicalize(path).map_err(|error| {
+            ConfigError::Invalid(format!(
+                "configuration file {} cannot be resolved: {error}",
+                path.display()
+            ))
+        })?;
+        if !config_path.is_file() {
+            return Err(ConfigError::Invalid(format!(
+                "configuration path {} is not a file",
+                config_path.display()
+            )));
+        }
+
+        let figment = Figment::new()
+            .merge(Toml::file(&config_path))
+            .merge(Env::prefixed("DEADBOLT_").split("__"));
+        let mut config: Self = figment.extract().map_err(|error| {
+            ConfigError::Invalid(format!(
+                "could not load configuration from {}: {error}",
+                config_path.display()
+            ))
+        })?;
+
+        let base_dir = config_path.parent().ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "configuration file {} has no parent directory",
+                config_path.display()
+            ))
+        })?;
+        config.policy_path = resolve_existing_file(base_dir, &config.policy_path, "policy_path")?;
+        config.audit_log_path = resolve_audit_path(base_dir, &config.audit_log_path)?;
+        for root in &mut config.allowed_roots {
+            if root.is_relative() {
+                *root = base_dir.join(&*root);
+            }
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn http_proxy_config(&self) -> Result<HttpProxyConfig, ConfigError> {
+        let settings = self.http_proxy.as_ref().ok_or_else(|| {
+            ConfigError::Invalid(
+                "http_proxy settings are required for the proxy-http command".to_owned(),
+            )
+        })?;
+        let upstream_url = Url::parse(&settings.upstream_url).map_err(|error| {
+            ConfigError::Invalid(format!(
+                "http_proxy.upstream_url is not a valid URL: {error}"
+            ))
+        })?;
+        let bind_address: SocketAddr = settings.bind_address.parse().map_err(|error| {
+            ConfigError::Invalid(format!(
+                "http_proxy.bind_address must be a socket address such as 127.0.0.1:8080: {error}"
+            ))
+        })?;
+        let upstream_secret_header = SecretHeaderMapping::new(
+            settings.upstream_secret_name.clone(),
+            &settings.outbound_secret_header,
+            settings.outbound_secret_prefix.clone(),
+        )?;
+
+        Ok(HttpProxyConfig {
+            upstream_url,
+            bind_address,
+            max_body_bytes: settings.max_body_bytes,
+            upstream_secret_header,
+            allowed_private_hosts: settings.allowed_private_hosts.clone(),
+        })
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        let broker = EnvSecretBroker::new(self.allowed_env_prefixes.clone())?;
+        let _ = broker;
+
+        for path in &self.shadow_value_allowlist {
+            if !valid_json_pointer(path) {
+                return Err(ConfigError::Invalid(format!(
+                    "shadow_value_allowlist contains an invalid JSON pointer: {path:?}"
+                )));
+            }
+        }
+
+        for secret_name in &self.mcp_secret_names {
+            if !self
+                .allowed_env_prefixes
+                .iter()
+                .any(|prefix| secret_name.starts_with(prefix))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "mcp_secret_names contains {secret_name:?}, which does not match allowed_env_prefixes"
+                )));
+            }
+        }
+
+        if let Some(control_plane_url) = &self.control_plane_url {
+            validate_http_url(control_plane_url, "control_plane_url")?;
+        }
+
+        if let Some(settings) = &self.http_proxy {
+            let proxy_config = self.http_proxy_config()?;
+            if proxy_config.max_body_bytes == 0 {
+                return Err(ConfigError::Invalid(
+                    "http_proxy.max_body_bytes must be greater than zero".to_owned(),
+                ));
+            }
+            if !self
+                .allowed_env_prefixes
+                .iter()
+                .any(|prefix| settings.upstream_secret_name.starts_with(prefix))
+            {
+                return Err(ConfigError::Invalid(
+                    "http_proxy.upstream_secret_name must match allowed_env_prefixes".to_owned(),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn decode_key(encoded: &str, field: &str) -> Result<[u8; 32], ConfigError> {
+    let bytes = hex::decode(encoded.trim())
+        .map_err(|error| ConfigError::Invalid(format!("invalid {field}: {error}")))?;
+    bytes
+        .try_into()
+        .map_err(|_| ConfigError::Invalid(format!("{field} must be 32 bytes")))
+}
+
+fn load_or_create(
+    path: &Path,
+    generate: impl FnOnce() -> String,
+    private: bool,
+) -> Result<String, ConfigError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_file() {
+                return Err(ConfigError::Invalid(format!(
+                    "{} is not a regular file",
+                    path.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if private && metadata.permissions().mode() & 0o077 != 0 {
+                    return Err(ConfigError::Invalid(format!(
+                        "{} must not be accessible to group or others",
+                        path.display()
+                    )));
+                }
+            }
+            let value = fs::read_to_string(path).map_err(|error| {
+                ConfigError::Invalid(format!("could not read {}: {error}", path.display()))
+            })?;
+            if value.len() > 1024 {
+                return Err(ConfigError::Invalid(format!(
+                    "{} is too large",
+                    path.display()
+                )));
+            }
+            Ok(value.trim().to_owned())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            #[cfg(not(unix))]
+            let _ = private;
+            let mut file = options.open(path).map_err(|error| {
+                ConfigError::Invalid(format!("could not create {}: {error}", path.display()))
+            })?;
+            let value = generate();
+            file.write_all(value.as_bytes())
+                .and_then(|_| file.sync_all())
+                .map_err(|error| {
+                    ConfigError::Invalid(format!("could not persist {}: {error}", path.display()))
+                })?;
+            Ok(value)
+        }
+        Err(error) => Err(ConfigError::Invalid(format!(
+            "could not inspect {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn valid_json_pointer(path: &str) -> bool {
+    if path.is_empty() {
+        return true;
+    }
+    if !path.starts_with('/') {
+        return false;
+    }
+    let mut chars = path.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '~' && !matches!(chars.next(), Some('0' | '1')) {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_existing_file(
+    base_dir: &Path,
+    configured_path: &Path,
+    field: &str,
+) -> Result<PathBuf, ConfigError> {
+    let path = if configured_path.is_absolute() {
+        configured_path.to_path_buf()
+    } else {
+        base_dir.join(configured_path)
+    };
+    let canonical = fs::canonicalize(&path).map_err(|error| {
+        ConfigError::Invalid(format!(
+            "{field} {} cannot be resolved; ensure it exists and is readable: {error}",
+            path.display()
+        ))
+    })?;
+    if !canonical.is_file() {
+        return Err(ConfigError::Invalid(format!(
+            "{field} {} is not a regular file",
+            canonical.display()
+        )));
+    }
+    fs::read_to_string(&canonical).map_err(|error| {
+        ConfigError::Invalid(format!(
+            "{field} {} cannot be read as UTF-8: {error}",
+            canonical.display()
+        ))
+    })?;
+    Ok(canonical)
+}
+
+fn resolve_audit_path(base_dir: &Path, configured_path: &Path) -> Result<PathBuf, ConfigError> {
+    let path = if configured_path.is_absolute() {
+        configured_path.to_path_buf()
+    } else {
+        base_dir.join(configured_path)
+    };
+    let file_name = path.file_name().ok_or_else(|| {
+        ConfigError::Invalid(format!(
+            "audit_log_path {} must name a file",
+            path.display()
+        ))
+    })?;
+    let parent = path.parent().ok_or_else(|| {
+        ConfigError::Invalid(format!(
+            "audit_log_path {} has no parent directory",
+            path.display()
+        ))
+    })?;
+    let canonical_parent = fs::canonicalize(parent).map_err(|error| {
+        ConfigError::Invalid(format!(
+            "audit_log_path parent {} must exist and be accessible: {error}",
+            parent.display()
+        ))
+    })?;
+    if !canonical_parent.is_dir() {
+        return Err(ConfigError::Invalid(format!(
+            "audit_log_path parent {} is not a directory",
+            canonical_parent.display()
+        )));
+    }
+    let canonical_path = canonical_parent.join(file_name);
+    if canonical_path.exists() && !canonical_path.is_file() {
+        return Err(ConfigError::Invalid(format!(
+            "audit_log_path {} is not a regular file",
+            canonical_path.display()
+        )));
+    }
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&canonical_path)
+        .map_err(|error| {
+            ConfigError::Invalid(format!(
+                "audit_log_path {} is not writable: {error}",
+                canonical_path.display()
+            ))
+        })?;
+    Ok(canonical_path)
+}
+
+fn validate_http_url(url: &str, field: &str) -> Result<(), ConfigError> {
+    let parsed = Url::parse(url)
+        .map_err(|error| ConfigError::Invalid(format!("{field} is not a valid URL: {error}")))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{field} must be an HTTP(S) URL with a host and without embedded credentials"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppConfig, valid_json_pointer};
+    use deadbolt_core::{QuotaManager, QuotaMode};
+    use figment::{
+        Figment,
+        providers::{Format, Toml},
+    };
+
+    #[test]
+    fn node_identity_is_persisted_and_configured_keys_are_validated()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let quota =
+            QuotaManager::open(directory.path().join("ce_usage.json"), QuotaMode::Community)?;
+        let base = "policy_path = 'policy.rego'\naudit_log_path = 'audit.jsonl'\n";
+        let config: AppConfig = Figment::new().merge(Toml::string(base)).extract()?;
+        let first = config.node_signer(&quota)?;
+        let second = config.node_signer(&quota)?;
+        assert_eq!(first.node_id(), second.node_id());
+        assert_eq!(first.public_key(), second.public_key());
+        assert!(directory.path().join("node_id").is_file());
+        assert!(directory.path().join("node_signing.key").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(directory.path().join("node_signing.key"))?
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+
+        let configured: AppConfig = Figment::new()
+            .merge(Toml::string(&format!(
+                "{base}[node]\nnode_id = 'configured'\nsigning_key_hex = '{}'\n[node.trusted_node_public_keys]\nremote = '{}'\n",
+                hex::encode([42; 32]),
+                hex::encode(first.public_key().to_bytes())
+            )))
+            .extract()?;
+        assert_eq!(configured.node_signer(&quota)?.node_id(), "configured");
+        let invalid: AppConfig = Figment::new()
+            .merge(Toml::string(&format!(
+                "{base}[node]\nsigning_key_hex = 'invalid'\n"
+            )))
+            .extract()?;
+        assert!(invalid.node_signer(&quota).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shadow_allowlist_defaults_empty_and_accepts_explicit_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = "policy_path = 'policy.rego'\naudit_log_path = 'audit.jsonl'\n";
+        let config: AppConfig = Figment::new().merge(Toml::string(base)).extract()?;
+        assert!(config.shadow_value_allowlist.is_empty());
+        let config: AppConfig = Figment::new()
+            .merge(Toml::string(&format!(
+                "{base}shadow_value_allowlist = ['/args/0', '/a~1b']\n"
+            )))
+            .extract()?;
+        assert_eq!(config.shadow_value_allowlist, ["/args/0", "/a~1b"]);
+        assert!(valid_json_pointer(""));
+        assert!(valid_json_pointer("/a~1b/~0"));
+        assert!(!valid_json_pointer("args.name"));
+        assert!(!valid_json_pointer("/bad~2"));
+        let invalid: AppConfig = Figment::new()
+            .merge(Toml::string(&format!(
+                "{base}allowed_env_prefixes = ['SAFE_']\nshadow_value_allowlist = ['not/a/pointer']\n"
+            )))
+            .extract()?;
+        assert!(invalid.validate().is_err());
+        Ok(())
+    }
+}

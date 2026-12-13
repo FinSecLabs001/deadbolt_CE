@@ -1,0 +1,47 @@
+﻿[workspace]
+resolver = "2"
+members = [
+    "crates/deadbolt-core",
+    "crates/deadbolt-compiler",
+    "crates/deadbolt-mcp",
+    "crates/deadbolt-http",
+    "cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+async-trait = "0.1"
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+chrono = { version = "0.4", features = ["serde"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+figment = { version = "0.10", features = ["env", "toml"] }
+hex = "0.4"
+hyper = "1"
+http = "1"
+jsonschema = "0.33"
+rand_core = { version = "0.6", features = ["getrandom"] }
+regex = "1"
+regorus = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+sqlparser = { version = "0.53", features = ["visitor"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tower = { version = "0.5", features = ["util"] }
+uuid = { version = "1", features = ["serde", "v4", "v7"] }
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
