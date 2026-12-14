@@ -153,7 +153,7 @@ jobs:
       - name: Prepare evidence and dispatch compliance sync
         if: startsWith(github.ref, 'refs/tags/v') || steps.changes.outputs.dependencies == 'true'
         env:
-          COMPLIANCE_SYNC_TOKEN: ${{ secrets.COMPLIANCE_SYNC_TOKEN }}
+          COMPLIANCE_SYNC: ${{ secrets.COMPLIANCE_SYNC }}
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p evidence
