@@ -26,5 +26,4 @@ uuid = { workspace = true }
 workspace = true
 
 [dev-dependencies]
-rand_core = { workspace = true }
 tempfile = "3"

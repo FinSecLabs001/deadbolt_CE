@@ -55,14 +55,37 @@ impl Ed25519BundleVerifier {
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::{Signer, SigningKey};
-    use rand_core::OsRng;
 
     use super::{Ed25519BundleVerifier, SignedBundle};
     use crate::error::DeadboltError;
 
     #[test]
+    fn verifies_known_ed25519_signature() -> Result<(), Box<dyn std::error::Error>> {
+        let mut secret = [0; 32];
+        hex::decode_to_slice(
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            &mut secret,
+        )?;
+        let signing_key = SigningKey::from_bytes(&secret);
+        assert_eq!(
+            hex::encode(signing_key.verifying_key().to_bytes()),
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        );
+        let signature = hex::decode(concat!(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155",
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        ))?;
+        assert_eq!(signing_key.sign(b"").to_bytes().as_slice(), signature);
+        Ed25519BundleVerifier::new(signing_key.verifying_key()).verify(&SignedBundle {
+            payload: vec![],
+            signature,
+        })?;
+        Ok(())
+    }
+
+    #[test]
     fn verifies_a_valid_ed25519_bundle() -> Result<(), DeadboltError> {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&[1; 32]);
         let payload = b"test policy bundle";
         let signature = signing_key.sign(payload);
         let bundle = SignedBundle {
@@ -76,8 +99,8 @@ mod tests {
 
     #[test]
     fn rejects_an_invalid_ed25519_bundle() {
-        let signing_key = SigningKey::generate(&mut OsRng);
-        let other_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&[1; 32]);
+        let other_key = SigningKey::from_bytes(&[2; 32]);
         let payload = b"test policy bundle";
         let signature = signing_key.sign(payload);
         let bundle = SignedBundle {
