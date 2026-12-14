@@ -14,7 +14,7 @@ use figment::{
     Figment,
     providers::{Env, Format, Toml},
 };
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use reqwest::Url;
 use serde::Deserialize;
 use thiserror::Error;
@@ -136,7 +136,11 @@ impl AppConfig {
             Some(key) => key.clone(),
             None => load_or_create(
                 &directory.join("node_signing.key"),
-                || hex::encode(SigningKey::generate(&mut OsRng).to_bytes()),
+                || {
+                    let mut secret = [0; 32];
+                    OsRng.fill_bytes(&mut secret);
+                    hex::encode(secret)
+                },
                 true,
             )?,
         };
