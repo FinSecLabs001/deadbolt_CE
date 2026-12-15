@@ -254,19 +254,23 @@ omitted so existing logs and hashes remain compatible.
 See [SECURITY.md](SECURITY.md) for supported versions and private vulnerability
 reporting.
 
-Versioned GitHub Releases include platform-specific `deadbolt` binaries,
-`SHA256SUMS.txt`, and a CycloneDX SBOM (`deadbolt-sbom.cdx.json`). Download the
-checksum file and the release assets you want to verify into the same
-directory, then verify their SHA-256 digests:
+Versioned GitHub Releases include platform-specific `deadbolt` binaries and
+archives, `SHA256SUMS.txt`, and a CycloneDX SBOM (`deadbolt-sbom.cdx.json`).
+The archives are also published to the root of the `deadbolt-releases` R2
+bucket. Publishing requires the `R2_ENDPOINT_URL`, `R2_ACCESS_KEY_ID`, and
+`R2_SECRET_ACCESS_KEY` repository secrets. Download the checksum file and
+the release assets you want to verify into the same directory, then verify
+their SHA-256 digests:
 
 ```sh
 sha256sum -c SHA256SUMS.txt
 ```
 
-On Windows PowerShell, verify a binary with:
+Use `sha256sum --ignore-missing -c SHA256SUMS.txt` if you downloaded only some
+of the assets. On Windows PowerShell, verify an archive with:
 
 ```powershell
-(Get-FileHash .\deadbolt-x86_64-pc-windows-msvc.exe -Algorithm SHA256).Hash
+(Get-FileHash .\deadbolt-ce-v0.1.1-windows-x86_64.zip -Algorithm SHA256).Hash
 ```
 
 Compare the reported hash with the matching entry in `SHA256SUMS.txt`. Review
