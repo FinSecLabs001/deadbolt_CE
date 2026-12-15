@@ -1,0 +1,229 @@
+name: Release
+
+"on":
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+            suffix: .exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+            suffix: ''
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            platform: linux-aarch64
+            suffix: ''
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      PRIV_DEPS: ${{ github.event.repository.name == 'Deadbolt-Enterprise' && secrets.PRIV_DEPS || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Configure private dependency credentials
+        if: github.event.repository.name == 'Deadbolt-Enterprise'
+        shell: bash
+        run: |
+          test -n "$PRIV_DEPS"
+          git config --global credential.https://github.com.helper \
+            '!f() { echo username=x-access-token; echo "password=$PRIV_DEPS"; }; f'
+      - name: Install Linux ARM64 linker
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes gcc-aarch64-linux-gnu
+      - name: Build release executables
+        run: cargo build --workspace --release --locked --target ${{ matrix.target }}
+      - name: Package release
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+          EXE_SUFFIX: ${{ matrix.suffix }}
+          REPOSITORY_NAME: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          VERSION="$GITHUB_REF_NAME"
+          case "$VERSION" in
+            */*) echo "Tag cannot contain a slash: $VERSION" >&2; exit 1 ;;
+          esac
+          edition=ce
+          if [[ "${REPOSITORY_NAME,,}" == "deadbolt-enterprise" ]]; then
+            edition=enterprise
+          fi
+          mkdir -p package release-assets
+          cargo metadata --no-deps --format-version 1 --locked > metadata.json
+          python -c '
+          import json, os, shutil
+          from pathlib import Path
+
+          data = json.loads(Path("metadata.json").read_text(encoding="utf-8"))
+          members = set(data["workspace_members"])
+          release = Path("target") / os.environ["TARGET"] / "release"
+          suffix = os.environ["EXE_SUFFIX"]
+          found = []
+          for package in data["packages"]:
+              if package["id"] not in members:
+                  continue
+              for target in package["targets"]:
+                  if "bin" not in target["kind"]:
+                      continue
+                  binary = release / (target["name"] + suffix)
+                  if binary.is_file():
+                      shutil.copy2(binary, Path("package") / binary.name)
+                      shutil.copy2(binary, Path("release-assets") / (target["name"] + "-" + os.environ["TARGET"] + suffix))
+                      found.append(target["name"])
+          if not found:
+              raise SystemExit("No workspace release executables were built")
+          if os.environ["REPOSITORY_NAME"].lower() != "deadbolt-enterprise" and "deadbolt" not in found:
+              raise SystemExit("Expected deadbolt release executable was not built")
+          '
+          if [[ "$edition" == enterprise && "$PLATFORM" == linux-* ]]; then
+            cp "target/$TARGET/release/libdeadbolt_shim.so" package/
+          fi
+          cp LICENSE NOTICE package/
+          archive="deadbolt-${edition}-${VERSION}-${PLATFORM}"
+          if [[ "$PLATFORM" == windows-* ]]; then
+            python -c 'import shutil, sys; shutil.make_archive(sys.argv[1], "zip", root_dir="package")' "release-assets/$archive"
+          else
+            tar -C package -czf "release-assets/${archive}.tar.gz" .
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+      PRIV_DEPS: ${{ github.event.repository.name == 'Deadbolt-Enterprise' && secrets.PRIV_DEPS || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Configure private dependency credentials
+        if: github.event.repository.name == 'Deadbolt-Enterprise'
+        shell: bash
+        run: |
+          test -n "$PRIV_DEPS"
+          git config --global credential.https://github.com.helper \
+            '!f() { echo username=x-access-token; echo "password=$PRIV_DEPS"; }; f'
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate CycloneDX SBOM
+        run: |
+          cargo install --locked cargo-cyclonedx
+          cargo cyclonedx --manifest-path cli/Cargo.toml --format json --describe crate --target all
+          mv cli/bom.json release-assets/deadbolt-sbom.cdx.json
+          cp LICENSE NOTICE release-assets/
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: sha256sum deadbolt-* > SHA256SUMS.txt
+      - name: Upload archives to Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+        run: |
+          set -euo pipefail
+          test -n "$AWS_ACCESS_KEY_ID"
+          test -n "$AWS_SECRET_ACCESS_KEY"
+          test -n "$R2_ENDPOINT_URL"
+          shopt -s nullglob
+          archives=(release-assets/*.zip release-assets/*.tar.gz)
+          if [ "${#archives[@]}" -ne 3 ]; then
+            echo "Expected exactly three release archives" >&2
+            exit 1
+          fi
+          for archive in "${archives[@]}"; do
+            aws s3 cp "$archive" "s3://deadbolt-releases/${archive##*/}" --endpoint-url "$R2_ENDPOINT_URL"
+          done
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/deadbolt-*
+            release-assets/SHA256SUMS.txt
+            release-assets/LICENSE
+            release-assets/NOTICE
+          fail_on_unmatched_files: true
+
+  sync-compliance:
+    name: Sync release compliance evidence
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare evidence and dispatch compliance sync
+        env:
+          COMPLIANCE_SYNC: ${{ secrets.COMPLIANCE_SYNC }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p evidence
+          cp Cargo.lock evidence/Cargo.lock
+          gh release download "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern SHA256SUMS.txt \
+            --dir evidence
+          cargo_lock_base64="$(gzip -c evidence/Cargo.lock | base64 -w 0)"
+          sha256sums_base64="$(base64 -w 0 evidence/SHA256SUMS.txt)"
+          jq -n \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg commit_sha "$GITHUB_SHA" \
+            --arg release_tag "$GITHUB_REF_NAME" \
+            --arg cargo_lock_base64 "$cargo_lock_base64" \
+            --arg sha256sums_base64 "$sha256sums_base64" \
+            '{
+              event_type: "product_evidence_sync",
+              client_payload: {
+                repository: $repository,
+                commit_sha: $commit_sha,
+                release_tag: $release_tag,
+                cargo_lock_base64: $cargo_lock_base64,
+                cargo_lock_encoding: "gzip+base64",
+                sha256sums_base64: $sha256sums_base64,
+                sha256sums_scope: "release-artifacts"
+              }
+            }' > evidence/dispatch.json
+          payload_size="$(wc -c < evidence/dispatch.json)"
+          if [ "$payload_size" -gt 60000 ]; then
+            echo "Compliance dispatch payload exceeds the safe 60 KB limit: ${payload_size} bytes" >&2
+            exit 1
+          fi
+          curl --fail-with-body --silent --show-error \
+            --request POST \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer ${COMPLIANCE_SYNC}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            --header "Content-Type: application/json" \
+            --data-binary @evidence/dispatch.json \
+            https://api.github.com/repos/finsec-labs/deadbolt_compliance/dispatches
