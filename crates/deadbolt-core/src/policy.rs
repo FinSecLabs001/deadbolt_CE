@@ -7,7 +7,10 @@ use crate::intent::CanonicalIntent;
 
 const ALLOW_RULE_ID: &str = "deadbolt.authz.allow";
 const DEFAULT_DENY_RULE_ID: &str = "default_deny";
-const ALLOW_QUERY_FAILED_RULE_ID: &str = "allow_query_failed";
+const ALLOW_UNDEFINED_RULE_ID: &str = "allow_undefined";
+const ALLOW_QUERY_ERROR_RULE_ID: &str = "allow_query_error";
+const ALLOW_NOT_BOOLEAN_RULE_ID: &str = "allow_not_boolean";
+const ALLOW_AMBIGUOUS_RULE_ID: &str = "allow_ambiguous";
 const POLICY_LOAD_ERROR_RULE_ID: &str = "policy_load_error";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,15 +135,39 @@ impl PolicyEvaluator for RegoEvaluator {
             "raw_context_hash": intent.raw_context_hash,
         })));
 
-        let decision = match engine.eval_bool_query("data.deadbolt.authz.allow".to_owned(), false) {
-            Ok(true) => PolicyDecision::Allow {
-                rule_id: ALLOW_RULE_ID.to_owned(),
-            },
-            Ok(false) => self.deny("policy evaluation returned false", DEFAULT_DENY_RULE_ID),
+        let decision = match engine.eval_query("data.deadbolt.authz.allow".to_owned(), false) {
             Err(error) => self.deny(
-                format!("policy evaluation failed or was undefined: {error}"),
-                ALLOW_QUERY_FAILED_RULE_ID,
+                format!("policy evaluation failed: {error}"),
+                ALLOW_QUERY_ERROR_RULE_ID,
             ),
+            Ok(results) => match results.result.as_slice() {
+                [] => self.deny(
+                    "allow rule is undefined for this input",
+                    ALLOW_UNDEFINED_RULE_ID,
+                ),
+                [result] => match result.expressions.as_slice() {
+                    [expression] => match expression.value.as_bool().copied() {
+                        Ok(true) => PolicyDecision::Allow {
+                            rule_id: ALLOW_RULE_ID.to_owned(),
+                        },
+                        Ok(false) => {
+                            self.deny("policy evaluation returned false", DEFAULT_DENY_RULE_ID)
+                        }
+                        Err(_) => self.deny(
+                            "allow rule did not evaluate to a boolean",
+                            ALLOW_NOT_BOOLEAN_RULE_ID,
+                        ),
+                    },
+                    _ => self.deny(
+                        "allow query produced more than one expression",
+                        ALLOW_AMBIGUOUS_RULE_ID,
+                    ),
+                },
+                _ => self.deny(
+                    "allow query produced more than one value",
+                    ALLOW_AMBIGUOUS_RULE_ID,
+                ),
+            },
         };
         let mut metadata = decision.metadata(intent);
         if matches!(decision, PolicyDecision::Allow { .. }) {
@@ -218,12 +245,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn undefined_allow_rule_reports_allow_query_failed() {
+    async fn undefined_allow_rule_reports_allow_undefined() {
         let evaluator = RegoEvaluator::new("package deadbolt.authz", EnforcementMode::Enforce);
 
         let decision = evaluator.evaluate(&intent("read", "data/file")).await;
 
-        assert_eq!(rule_id_of(&decision), "allow_query_failed");
+        assert_eq!(rule_id_of(&decision), "allow_undefined");
+    }
+
+    #[tokio::test]
+    async fn non_boolean_allow_rule_reports_allow_not_boolean() {
+        let evaluator = RegoEvaluator::new(
+            "package deadbolt.authz\nimport rego.v1\nallow := \"yes\"\n",
+            EnforcementMode::Enforce,
+        );
+
+        let decision = evaluator.evaluate(&intent("read", "data/file")).await;
+
+        assert_eq!(rule_id_of(&decision), super::ALLOW_NOT_BOOLEAN_RULE_ID);
     }
 
     #[tokio::test]
