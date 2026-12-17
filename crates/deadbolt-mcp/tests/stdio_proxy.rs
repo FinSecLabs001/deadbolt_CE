@@ -30,10 +30,11 @@ struct TestMutator {
 impl RequestMutator for TestMutator {
     async fn mutate_mcp_call(&self, params: &mut Value, meta: &Value) -> Result<(), DeadboltError> {
         assert!(meta["decision"] == "allow" || meta["decision"] == "shadow_deny");
-        assert_eq!(meta["rule_id"], "deadbolt.authz.allow");
         if meta["decision"] == "shadow_deny" {
+            assert_eq!(meta["rule_id"], "default_deny");
             assert!(meta["reason"].as_str().is_some());
         } else {
+            assert_eq!(meta["rule_id"], "deadbolt.authz.allow");
             assert!(meta.get("reason").is_none());
         }
         assert!(meta["request_id"].as_str().is_some());
