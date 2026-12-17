@@ -49,7 +49,7 @@ impl RequestMutator for TestMutator {
         meta: &serde_json::Value,
     ) -> Result<(), DeadboltError> {
         assert_eq!(meta["decision"], "shadow_deny");
-        assert_eq!(meta["rule_id"], "deadbolt.authz.allow");
+        assert_eq!(meta["rule_id"], "default_deny");
         assert!(meta["reason"].as_str().is_some());
         assert!(meta["request_id"].as_str().is_some());
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -496,7 +496,7 @@ async fn forwards_get_with_secret_and_blocks_delete() -> Result<(), Box<dyn std:
     assert_eq!(delete_response.status(), StatusCode::FORBIDDEN);
     let denial: serde_json::Value = delete_response.json().await?;
     assert_eq!(denial["error"], "policy_denied");
-    assert_eq!(denial["rule_id"], "deadbolt.authz.allow");
+    assert_eq!(denial["rule_id"], "default_deny");
     assert!(denial["request_id"].as_str().is_some());
     assert_eq!(upstream_requests.load(Ordering::SeqCst), 1);
     verify_audit_log(&audit_path).await?;

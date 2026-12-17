@@ -6,7 +6,9 @@ use crate::error::DeadboltError;
 use crate::intent::CanonicalIntent;
 
 const ALLOW_RULE_ID: &str = "deadbolt.authz.allow";
-const POLICY_RULE_ID: &str = "deadbolt.authz";
+const DEFAULT_DENY_RULE_ID: &str = "default_deny";
+const ALLOW_QUERY_FAILED_RULE_ID: &str = "allow_query_failed";
+const POLICY_LOAD_ERROR_RULE_ID: &str = "policy_load_error";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EnforcementMode {
@@ -112,7 +114,7 @@ impl PolicyEvaluator for RegoEvaluator {
         ) {
             let decision = self.deny(
                 format!("policy could not be loaded: {error}"),
-                POLICY_RULE_ID,
+                POLICY_LOAD_ERROR_RULE_ID,
             );
             let metadata = decision.metadata(intent);
             return Ok((decision, metadata));
@@ -134,10 +136,10 @@ impl PolicyEvaluator for RegoEvaluator {
             Ok(true) => PolicyDecision::Allow {
                 rule_id: ALLOW_RULE_ID.to_owned(),
             },
-            Ok(false) => self.deny("policy evaluation returned false", ALLOW_RULE_ID),
+            Ok(false) => self.deny("policy evaluation returned false", DEFAULT_DENY_RULE_ID),
             Err(error) => self.deny(
                 format!("policy evaluation failed or was undefined: {error}"),
-                ALLOW_RULE_ID,
+                ALLOW_QUERY_FAILED_RULE_ID,
             ),
         };
         let mut metadata = decision.metadata(intent);
@@ -177,6 +179,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{EnforcementMode, PolicyDecision, PolicyEvaluator, RegoEvaluator};
+    use crate::error::DeadboltError;
     use crate::intent::CanonicalIntent;
 
     const DEFAULT_POLICY: &str = include_str!("../../../policies/default.rego");
@@ -193,6 +196,46 @@ mod tests {
             parameters: Value::Null,
             raw_context_hash: String::new(),
         }
+    }
+
+    fn rule_id_of(decision: &Result<PolicyDecision, DeadboltError>) -> &str {
+        match decision {
+            Ok(PolicyDecision::Allow { rule_id }) => rule_id,
+            Ok(PolicyDecision::Deny { rule_id, .. }) => rule_id,
+            Ok(PolicyDecision::ShadowDeny { rule_id, .. }) => rule_id,
+            Err(_) => "<evaluation returned Err>",
+        }
+    }
+
+    #[tokio::test]
+    async fn denial_does_not_report_the_allow_rule_id() {
+        let evaluator = RegoEvaluator::new(DEFAULT_POLICY, EnforcementMode::Enforce);
+
+        let decision = evaluator.evaluate(&intent("delete", "data/file")).await;
+
+        assert_ne!(rule_id_of(&decision), super::ALLOW_RULE_ID);
+        assert_eq!(rule_id_of(&decision), super::DEFAULT_DENY_RULE_ID);
+    }
+
+    #[tokio::test]
+    async fn undefined_allow_rule_reports_allow_query_failed() {
+        let evaluator = RegoEvaluator::new("package deadbolt.authz", EnforcementMode::Enforce);
+
+        let decision = evaluator.evaluate(&intent("read", "data/file")).await;
+
+        assert_eq!(rule_id_of(&decision), "allow_query_failed");
+    }
+
+    #[tokio::test]
+    async fn unloadable_policy_reports_load_error_rule_id() {
+        let evaluator = RegoEvaluator::new(
+            "package deadbolt.authz\nallow if {",
+            EnforcementMode::Enforce,
+        );
+
+        let decision = evaluator.evaluate(&intent("read", "data/file")).await;
+
+        assert_eq!(rule_id_of(&decision), super::POLICY_LOAD_ERROR_RULE_ID);
     }
 
     #[tokio::test]
