@@ -29,6 +29,8 @@ pub struct AuditEntry {
     pub action: String,
     pub resource: String,
     pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -104,6 +106,8 @@ struct AuditLogLine {
     action: String,
     resource: String,
     decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rule_id: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -142,6 +146,8 @@ struct HashMaterial<'a> {
     action: &'a str,
     resource: &'a str,
     decision: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shadow_telemetry: Option<&'a serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -334,6 +340,7 @@ impl JsonlHashChainSink {
             action: entry.action,
             resource: entry.resource,
             decision: entry.decision,
+            rule_id: entry.rule_id,
             shadow_telemetry: entry.shadow_telemetry,
             node_id: entry.node_id,
             node_seq_num: entry.node_seq_num,
@@ -636,6 +643,7 @@ fn calculate_hash(line: &AuditLogLine) -> Result<String, DeadboltError> {
         action: &line.action,
         resource: &line.resource,
         decision: &line.decision,
+        rule_id: line.rule_id.as_deref(),
         shadow_telemetry: line.shadow_telemetry.as_ref(),
         node_id: line.node_id.as_deref(),
         node_seq_num: line.node_seq_num,
@@ -681,6 +689,7 @@ mod tests {
             action: "read".to_owned(),
             resource: "data/file".to_owned(),
             decision: "allow".to_owned(),
+            rule_id: None,
             shadow_telemetry: None,
             node_id: None,
             node_seq_num: None,
@@ -855,6 +864,81 @@ mod tests {
         sink.record(entry("new")).await?;
         drop(sink);
         verify_audit_log(&path).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mixed_log_with_and_without_rule_id_verifies() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempdir()?;
+        let path = directory.path().join("mixed.jsonl");
+
+        {
+            let sink = JsonlHashChainSink::open(&path).await?;
+            sink.record(entry("legacy-first")).await?;
+            sink.record(entry("legacy-second")).await?;
+        }
+        {
+            let sink = JsonlHashChainSink::open(&path).await?;
+            let mut denied = entry("ruled-deny");
+            denied.decision = "deny".to_owned();
+            denied.rule_id = Some("default_deny".to_owned());
+            sink.record(denied).await?;
+            let mut allowed = entry("ruled-allow");
+            allowed.rule_id = Some("deadbolt.authz.allow".to_owned());
+            sink.record(allowed).await?;
+        }
+
+        let contents = tokio::fs::read_to_string(&path).await?;
+        let lines: Vec<serde_json::Value> = contents
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].get("rule_id").is_none());
+        assert!(lines[1].get("rule_id").is_none());
+        assert_eq!(lines[2]["rule_id"], "default_deny");
+        assert_eq!(lines[3]["rule_id"], "deadbolt.authz.allow");
+
+        verify_audit_log(&path).await?;
+        let sink = JsonlHashChainSink::open(&path).await?;
+        sink.record(entry("after-reopen")).await?;
+        drop(sink);
+        verify_audit_log(&path).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rule_id_is_protected_by_the_chain() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let path = directory.path().join("rule-id.jsonl");
+        let sink = JsonlHashChainSink::open(&path).await?;
+        sink.record(entry("legacy")).await?;
+        let mut denied = entry("denied");
+        denied.decision = "deny".to_owned();
+        denied.rule_id = Some("default_deny".to_owned());
+        sink.record(denied).await?;
+        drop(sink);
+        verify_audit_log(&path).await?;
+
+        let original = tokio::fs::read_to_string(&path).await?;
+        let field = "\"rule_id\":\"default_deny\",";
+        assert_eq!(original.matches(field).count(), 1);
+
+        // Rewriting the value and stripping the field must both break the chain.
+        for tampered in [
+            original.replace(field, "\"rule_id\":\"deadbolt.authz.allow\","),
+            original.replace(field, ""),
+        ] {
+            tokio::fs::write(&path, tampered).await?;
+            let verification = verify_audit_log(&path).await;
+            assert!(matches!(
+                verification,
+                Err(DeadboltError::AuditChainIntegrity(message))
+                    if message.contains("line 2")
+                        && message.contains("entry hash does not match")
+            ));
+        }
         Ok(())
     }
 }

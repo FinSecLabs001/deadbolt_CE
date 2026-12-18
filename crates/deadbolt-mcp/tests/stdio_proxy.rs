@@ -597,6 +597,36 @@ async fn allowed_tool_reaches_child_and_denied_tool_is_blocked()
     assert!(!child_input.contains("token-init"));
     assert!(!child_input.contains("token-call"));
     assert!(!child_input.contains("delete_file"));
+
+    let entries: Vec<Value> = tokio::fs::read_to_string(&audit_path)
+        .await?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let denied_response = responses
+        .iter()
+        .find(|response| response.get("id").and_then(Value::as_str) == Some("denied-id"))
+        .ok_or("denied-id has no client response")?;
+    let denied_request_id = denied_response
+        .pointer("/error/data/request_id")
+        .and_then(Value::as_str)
+        .ok_or("denied-id response has no request_id")?;
+    let denied_rule_id = denied_response
+        .pointer("/error/data/rule_id")
+        .and_then(Value::as_str)
+        .ok_or("denied-id response has no rule_id")?;
+    let denied_entry = entries
+        .iter()
+        .find(|entry| entry["request_id"] == denied_request_id)
+        .ok_or("denied-id has no audit entry")?;
+    assert_eq!(denied_entry["decision"], "deny");
+    assert_eq!(denied_entry["rule_id"], denied_rule_id);
+    let allowed_entries: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry["decision"] == "allow")
+        .collect();
+    assert_eq!(allowed_entries.len(), 1);
+    assert_eq!(allowed_entries[0]["rule_id"], "deadbolt.authz.allow");
     verify_audit_log(&audit_path).await?;
     Ok(())
 }

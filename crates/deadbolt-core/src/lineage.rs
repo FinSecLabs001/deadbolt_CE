@@ -155,6 +155,7 @@ fn lifecycle_entry(protocol: &str, action: &str) -> AuditEntry {
         action: action.to_owned(),
         resource: String::new(),
         decision: "allow".to_owned(),
+        rule_id: None,
         shadow_telemetry: None,
         node_id: None,
         node_seq_num: None,
