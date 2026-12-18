@@ -499,6 +499,21 @@ async fn forwards_get_with_secret_and_blocks_delete() -> Result<(), Box<dyn std:
     assert_eq!(denial["rule_id"], "default_deny");
     assert!(denial["request_id"].as_str().is_some());
     assert_eq!(upstream_requests.load(Ordering::SeqCst), 1);
+    let denial_request_id = denial["request_id"]
+        .as_str()
+        .ok_or("403 body has no request_id")?;
+    let entries: Vec<serde_json::Value> = tokio::fs::read_to_string(&audit_path)
+        .await?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let delete_entry = entries
+        .iter()
+        .find(|entry| entry["request_id"] == denial_request_id)
+        .ok_or("DELETE has no audit entry")?;
+    assert_eq!(delete_entry["decision"], "deny");
+    assert_eq!(delete_entry["rule_id"], "default_deny");
+    assert_eq!(delete_entry["rule_id"], denial["rule_id"]);
     verify_audit_log(&audit_path).await?;
 
     if proxy_shutdown.send(()).is_err() {

@@ -385,6 +385,7 @@ async fn proxy_request(
                 state,
                 &intent,
                 "deny",
+                Some("path_canonicalization"),
                 &method,
                 &uri,
                 session.as_deref_mut(),
@@ -405,6 +406,7 @@ async fn proxy_request(
                 state,
                 &canonical_intent,
                 "deny",
+                Some("policy_evaluation"),
                 &method,
                 &uri,
                 session.as_deref_mut(),
@@ -420,6 +422,7 @@ async fn proxy_request(
                 state,
                 &canonical_intent,
                 "deny",
+                Some(rule_id.as_str()),
                 &method,
                 &uri,
                 session.as_deref_mut(),
@@ -427,22 +430,24 @@ async fn proxy_request(
             .await?;
             return Err(policy_denied(request_id, &rule_id));
         }
-        PolicyDecision::Allow { .. } => {
+        PolicyDecision::Allow { rule_id } => {
             record_audit(
                 state,
                 &canonical_intent,
                 "allow",
+                Some(rule_id.as_str()),
                 &method,
                 &uri,
                 session.as_deref_mut(),
             )
             .await?;
         }
-        PolicyDecision::ShadowDeny { .. } => {
+        PolicyDecision::ShadowDeny { rule_id, .. } => {
             record_audit(
                 state,
                 &canonical_intent,
                 "shadow_deny",
+                Some(rule_id.as_str()),
                 &method,
                 &uri,
                 session.as_deref_mut(),
@@ -488,6 +493,7 @@ async fn proxy_request(
                     state,
                     &canonical_intent,
                     "secret_resolution_failed",
+                    None,
                     &method,
                     &uri,
                     session.as_deref_mut(),
@@ -534,6 +540,7 @@ async fn proxy_request(
             state,
             &canonical_intent,
             "request_mutation_failed",
+            None,
             &method,
             &uri,
             session.as_deref_mut(),
@@ -668,6 +675,7 @@ async fn record_audit(
     state: &ProxyState,
     intent: &CanonicalIntent,
     decision: &str,
+    rule_id: Option<&str>,
     method: &Method,
     uri: &Uri,
     session: Option<&mut LineageSession>,
@@ -681,6 +689,7 @@ async fn record_audit(
         action: intent.action.clone(),
         resource: intent.resource.clone(),
         decision: decision.to_owned(),
+        rule_id: rule_id.map(str::to_owned),
         shadow_telemetry: state.policy_evaluator.shadow_mode().then(|| {
             intent.shadow_telemetry_with_allowlist(
                 Some(method.as_str()),

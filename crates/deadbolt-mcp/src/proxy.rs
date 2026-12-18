@@ -547,7 +547,7 @@ impl McpStdioProxy {
             Ok(McpOperation::PassThrough) => {
                 let intent = intent_for_passthrough(request, request_id, raw_request);
                 self.audit_sink
-                    .record(self.audit_entry(&intent, "passthrough"))
+                    .record(self.audit_entry(&intent, "passthrough", None))
                     .await?;
                 Ok(Some(None))
             }
@@ -670,7 +670,7 @@ impl McpStdioProxy {
                     raw_request,
                 );
                 self.audit_sink
-                    .record(self.audit_entry(&intent, "invalid_request"))
+                    .record(self.audit_entry(&intent, "invalid_request", None))
                     .await?;
                 self.write_error(output, response_id(request), -32602, reason, None)
                     .await?;
@@ -723,15 +723,15 @@ impl McpStdioProxy {
         };
 
         match decision {
-            PolicyDecision::Allow { .. } => {
+            PolicyDecision::Allow { rule_id } => {
                 self.audit_sink
-                    .record(self.audit_entry(&canonical_intent, "allow"))
+                    .record(self.audit_entry(&canonical_intent, "allow", Some(&rule_id)))
                     .await?;
                 Ok(Some(decision_meta))
             }
-            PolicyDecision::ShadowDeny { .. } => {
+            PolicyDecision::ShadowDeny { rule_id, .. } => {
                 self.audit_sink
-                    .record(self.audit_entry(&canonical_intent, "shadow_deny"))
+                    .record(self.audit_entry(&canonical_intent, "shadow_deny", Some(&rule_id)))
                     .await?;
                 Ok(Some(decision_meta))
             }
@@ -755,7 +755,7 @@ impl McpStdioProxy {
         W: AsyncWrite + Unpin + Send,
     {
         self.audit_sink
-            .record(self.audit_entry(intent, "deny"))
+            .record(self.audit_entry(intent, "deny", Some(rule_id)))
             .await?;
 
         if request.id.is_some() {
@@ -815,7 +815,12 @@ impl McpStdioProxy {
         })
     }
 
-    fn audit_entry(&self, intent: &CanonicalIntent, decision: &str) -> AuditEntry {
+    fn audit_entry(
+        &self,
+        intent: &CanonicalIntent,
+        decision: &str,
+        rule_id: Option<&str>,
+    ) -> AuditEntry {
         AuditEntry {
             timestamp: intent.timestamp,
             request_id: intent.request_id,
@@ -825,6 +830,7 @@ impl McpStdioProxy {
             action: intent.action.clone(),
             resource: intent.resource.clone(),
             decision: decision.to_owned(),
+            rule_id: rule_id.map(str::to_owned),
             shadow_telemetry: self.policy_evaluator.shadow_mode().then(|| {
                 intent.shadow_telemetry_with_allowlist(None, None, &self.shadow_value_allowlist)
             }),
