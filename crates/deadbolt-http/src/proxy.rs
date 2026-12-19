@@ -16,7 +16,7 @@ use chrono::Utc;
 use deadbolt_core::{
     AuditEntry, AuditSink, CanonicalIntent, DeadboltError, HttpMutationContext, LineageSession,
     NodeSigner, NoopRequestMutator, PolicyDecision, PolicyEvaluator, QuotaManager, RequestMutator,
-    SecretBroker, SessionHandoffToken,
+    SecretBroker, SessionHandoffToken, sanitize_policy_reason,
 };
 use hyper::header::{
     CONNECTION, CONTENT_LENGTH, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER,
@@ -417,12 +417,12 @@ async fn proxy_request(
     };
 
     match decision {
-        PolicyDecision::Deny { rule_id, .. } => {
-            record_audit(
+        PolicyDecision::Deny { reason, rule_id } => {
+            record_audit_with_reason(
                 state,
                 &canonical_intent,
                 "deny",
-                Some(rule_id.as_str()),
+                Some((rule_id.as_str(), Some(&reason))),
                 &method,
                 &uri,
                 session.as_deref_mut(),
@@ -431,23 +431,23 @@ async fn proxy_request(
             return Err(policy_denied(request_id, &rule_id));
         }
         PolicyDecision::Allow { rule_id } => {
-            record_audit(
+            record_audit_with_reason(
                 state,
                 &canonical_intent,
                 "allow",
-                Some(rule_id.as_str()),
+                Some((rule_id.as_str(), None)),
                 &method,
                 &uri,
                 session.as_deref_mut(),
             )
             .await?;
         }
-        PolicyDecision::ShadowDeny { rule_id, .. } => {
-            record_audit(
+        PolicyDecision::ShadowDeny { reason, rule_id } => {
+            record_audit_with_reason(
                 state,
                 &canonical_intent,
                 "shadow_deny",
-                Some(rule_id.as_str()),
+                Some((rule_id.as_str(), Some(&reason))),
                 &method,
                 &uri,
                 session.as_deref_mut(),
@@ -680,6 +680,29 @@ async fn record_audit(
     uri: &Uri,
     session: Option<&mut LineageSession>,
 ) -> Result<(), (StatusCode, Value)> {
+    record_audit_with_reason(
+        state,
+        intent,
+        decision,
+        rule_id.map(|rule_id| (rule_id, None)),
+        method,
+        uri,
+        session,
+    )
+    .await
+}
+
+async fn record_audit_with_reason(
+    state: &ProxyState,
+    intent: &CanonicalIntent,
+    decision: &str,
+    rule_id_reason: Option<(&str, Option<&str>)>,
+    method: &Method,
+    uri: &Uri,
+    session: Option<&mut LineageSession>,
+) -> Result<(), (StatusCode, Value)> {
+    let (rule_id, reason) =
+        rule_id_reason.map_or((None, None), |(rule_id, reason)| (Some(rule_id), reason));
     let entry = AuditEntry {
         timestamp: intent.timestamp,
         request_id: intent.request_id,
@@ -690,6 +713,9 @@ async fn record_audit(
         resource: intent.resource.clone(),
         decision: decision.to_owned(),
         rule_id: rule_id.map(str::to_owned),
+        schema_version: Some("0.1.0".to_owned()),
+        reason: reason.map(sanitize_policy_reason),
+        raw_context_hash: Some(intent.raw_context_hash.clone()),
         shadow_telemetry: state.policy_evaluator.shadow_mode().then(|| {
             intent.shadow_telemetry_with_allowlist(
                 Some(method.as_str()),

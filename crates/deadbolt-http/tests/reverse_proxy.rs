@@ -25,8 +25,68 @@ use deadbolt_http::{HttpProxyConfig, HttpReverseProxy, SecretHeaderMapping};
 use ed25519_dalek::SigningKey;
 use reqwest::Url;
 use secrecy::SecretString;
+use sha2::{Digest, Sha256};
 use tokio::{net::TcpListener, sync::oneshot};
 use tower::ServiceExt;
+use uuid::Uuid;
+
+fn http_raw_hash(method: &str, path_and_query: &str, body: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(method.as_bytes());
+    hasher.update([0]);
+    hasher.update(path_and_query.as_bytes());
+    hasher.update([0]);
+    hasher.update(body);
+    hex::encode(hasher.finalize())
+}
+
+fn assert_http_audit_fields(
+    entry: &serde_json::Value,
+    decision: &str,
+    rule_id: &str,
+    reason: Option<&str>,
+    action: &str,
+    resource: &str,
+    raw_context_hash: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let timestamp = entry["timestamp"]
+        .as_str()
+        .ok_or("timestamp is not a string")?;
+    let parsed_timestamp = chrono::DateTime::parse_from_rfc3339(timestamp)?;
+    assert_eq!(
+        parsed_timestamp.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        timestamp
+    );
+    let request_id = Uuid::parse_str(
+        entry["request_id"]
+            .as_str()
+            .ok_or("request_id is not a string")?,
+    )?;
+    assert_eq!(entry["request_id"], request_id.to_string());
+    assert_eq!(entry["actor"], "http-client");
+    assert_eq!(entry["protocol"], "http");
+    assert_eq!(entry.get("tool_name"), None);
+    assert_eq!(entry["action"], action);
+    assert_eq!(entry["resource"], resource);
+    assert_eq!(entry["decision"], decision);
+    assert_eq!(entry["rule_id"], rule_id);
+    assert_eq!(entry["reason"].as_str(), reason);
+    assert_eq!(entry["raw_context_hash"], raw_context_hash);
+    assert_eq!(entry["schema_version"], "0.1.0");
+    for field in [
+        "node_id",
+        "node_seq_num",
+        "node_prev_hash",
+        "agent_id",
+        "session_id",
+        "session_seq",
+        "prev_session_hash",
+        "pid",
+    ] {
+        assert_eq!(entry.get(field), None, "{field} should be absent");
+    }
+    Ok(())
+}
 
 struct TestMutator {
     calls: AtomicUsize,
@@ -511,10 +571,42 @@ async fn forwards_get_with_secret_and_blocks_delete() -> Result<(), Box<dyn std:
         .iter()
         .find(|entry| entry["request_id"] == denial_request_id)
         .ok_or("DELETE has no audit entry")?;
-    assert_eq!(delete_entry["decision"], "deny");
-    assert_eq!(delete_entry["rule_id"], "default_deny");
     assert_eq!(delete_entry["rule_id"], denial["rule_id"]);
-    verify_audit_log(&audit_path).await?;
+    assert_http_audit_fields(
+        delete_entry,
+        "deny",
+        "default_deny",
+        Some("policy evaluation returned false"),
+        "delete",
+        "/resource",
+        &http_raw_hash("DELETE", "/resource", b""),
+    )?;
+    let tower_delete_entry = entries
+        .iter()
+        .find(|entry| entry["decision"] == "deny" && entry["request_id"] != denial_request_id)
+        .ok_or("tower DELETE has no audit entry")?;
+    assert_http_audit_fields(
+        tower_delete_entry,
+        "deny",
+        "default_deny",
+        Some("policy evaluation returned false"),
+        "delete",
+        "/resource",
+        &http_raw_hash("DELETE", "/resource", b""),
+    )?;
+    let allow_entry = entries
+        .iter()
+        .find(|entry| entry["decision"] == "allow")
+        .ok_or("GET has no audit entry")?;
+    assert_http_audit_fields(
+        allow_entry,
+        "allow",
+        "deadbolt.authz.allow",
+        None,
+        "get",
+        "/resource",
+        &http_raw_hash("GET", "/resource?filter=visible", b""),
+    )?;
 
     if proxy_shutdown.send(()).is_err() {
         return Err("proxy server stopped before shutdown".into());
@@ -524,6 +616,9 @@ async fn forwards_get_with_secret_and_blocks_delete() -> Result<(), Box<dyn std:
     }
     proxy_task.await??;
     upstream_task.await??;
+    drop(proxy);
+    let verification = verify_audit_logs(std::slice::from_ref(&audit_path)).await;
+    assert!(verification.is_ok(), "{verification:?}");
     Ok(())
 }
 
@@ -700,6 +795,34 @@ async fn sanitizes_headers_and_records_shadow_telemetry() -> Result<(), Box<dyn 
     assert_eq!(entries.len(), 3);
     assert_eq!(entries[0]["decision"], "allow");
     assert_eq!(entries[1]["decision"], "shadow_deny");
+    let body = br#"{"value":7,"label":"approved","token":"hidden"}"#;
+    assert_http_audit_fields(
+        &entries[0],
+        "allow",
+        "deadbolt.authz.allow",
+        None,
+        "get",
+        "/resource",
+        &http_raw_hash("GET", "/resource?not=in-telemetry", body),
+    )?;
+    assert_http_audit_fields(
+        &entries[1],
+        "shadow_deny",
+        "default_deny",
+        Some("policy evaluation returned false"),
+        "delete",
+        "/resource",
+        &http_raw_hash("DELETE", "/resource?not=in-telemetry", body),
+    )?;
+    assert_http_audit_fields(
+        &entries[2],
+        "allow",
+        "deadbolt.authz.allow",
+        None,
+        "get",
+        "/resource",
+        &http_raw_hash("GET", "/resource?not=in-telemetry", body),
+    )?;
     for (entry, method) in entries.iter().take(2).zip(["GET", "DELETE"]) {
         assert_eq!(
             entry["shadow_telemetry"],
@@ -714,7 +837,9 @@ async fn sanitizes_headers_and_records_shadow_telemetry() -> Result<(), Box<dyn 
         );
     }
     assert!(entries[2].get("shadow_telemetry").is_none());
-    verify_audit_log(&audit_path).await?;
+    drop(audit);
+    let verification = verify_audit_logs(std::slice::from_ref(&audit_path)).await;
+    assert!(verification.is_ok(), "{verification:?}");
     shutdown
         .send(())
         .map_err(|_| "upstream stopped before shutdown")?;

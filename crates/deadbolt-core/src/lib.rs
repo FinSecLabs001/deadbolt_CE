@@ -10,7 +10,10 @@ pub mod proxy;
 pub mod quota;
 mod telemetry;
 
-pub use audit::{AuditEntry, AuditSink, JsonlHashChainSink, verify_audit_log, verify_audit_logs};
+pub use audit::{
+    AuditEntry, AuditSink, JsonlHashChainSink, sanitize_policy_reason, verify_audit_log,
+    verify_audit_logs,
+};
 pub use broker::{EnvSecretBroker, SecretBroker};
 pub use control::{ControlPlaneClient, Ed25519BundleVerifier, LocalStandaloneClient, SignedBundle};
 pub use error::DeadboltError;

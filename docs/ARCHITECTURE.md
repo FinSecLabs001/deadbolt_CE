@@ -77,17 +77,20 @@ both proxy decision paths:
 
 | Changed file | Change and current source locations |
 |---|---|
-| `crates/deadbolt-core/src/audit.rs` | `AuditEntry.rule_id: Option<String>` at `:33`; optional persisted `AuditLogLine.rule_id` at `:110`; optional `HashMaterial.rule_id` at `:150`; entry-to-line copy at `:343`; verifier/hash reconstruction at `:646`. Regression tests cover mixed legacy/new records at `:871-910` and rule-ID tampering at `:912-946`. |
-| `crates/deadbolt-core/src/lineage.rs` | Lifecycle audit entries initialize `rule_id` to `None` at `:148-168`; they are not policy decisions. |
-| `crates/deadbolt-http/src/proxy.rs` | Policy/canonicalization failures, allow, deny, and shadow-deny pass an identifier into `record_audit` at `:374-457`; post-policy secret/mutation failures pass `None` at `:473-557`; the builder stores it in `AuditEntry` at `:674-701`. |
-| `crates/deadbolt-http/tests/reverse_proxy.rs` | `forwards_get_with_secret_and_blocks_delete` reads the persisted audit file, correlates the DELETE by request ID, asserts its deny decision and `default_deny` rule ID, and verifies the chain at `:404-518`. |
-| `crates/deadbolt-mcp/src/proxy.rs` | Allow/shadow-deny and policy-deny branches pass the decision's ID at `:726-775`; passthrough/invalid records use `None` at `:547-548,670-671`; `audit_entry` stores the optional ID at `:818-845`. |
-| `crates/deadbolt-mcp/tests/stdio_proxy.rs` | `allowed_tool_reaches_child_and_denied_tool_is_blocked` reads the audit file and checks deny/allow rule IDs before production verification at `:516-631`. |
+| `crates/deadbolt-core/src/audit.rs` | Optional `AuditEntry.rule_id`, `schema_version`, `reason`, and `raw_context_hash` are declared at `:34-40`; the corresponding `AuditLogLine` fields are at `:117-123` and `HashMaterial` fields at `:163-169`. The writer copies them at `:357-383`; the verifier validates versions at `:605-612,663-667` and reconstructs hash material at `:717-745`. Missing optional fields remain omitted for legacy unversioned `v0.1.0` records. |
+| `crates/deadbolt-core/src/lineage.rs` | Lifecycle audit entries set `schema_version` to `"0.1.0"` and initialize `reason` and `raw_context_hash` to `None` at `:148-161`; lifecycle events are not policy decisions or intent records. |
+| `crates/deadbolt-http/src/proxy.rs` | Policy allow, deny, and shadow-deny branches pass rule IDs and policy reasons at `:420-457`; `record_audit_with_reason` stores the schema version, sanitized reason, and intent digest at `:695-718`. Other audit events use the same builder with no policy reason. |
+| `crates/deadbolt-http/tests/reverse_proxy.rs` | Proxy tests read closed audit files, assert all security and lineage fields for allow, deny, and shadow-deny requests, compare known context digests, and run production verification. |
+| `crates/deadbolt-mcp/src/proxy.rs` | Allow/shadow-deny and policy-deny branches pass decision data at `:733-762`; `audit_entry` stores schema version, sanitized reason, and the intent digest at `:838-857`. Passthrough and other non-policy events omit the reason. |
+| `crates/deadbolt-mcp/tests/stdio_proxy.rs` | Proxy tests read closed audit files and assert all security and lineage fields for allow, deny, and shadow-deny requests, including known context digests and rule IDs. |
 
-`None` is omitted from JSONL and from `HashMaterial`, retaining the serialized
-shape and hash input for legacy records that predate `rule_id`. Present values
-are serialized in the same field order in the persisted line and hash
-material, so changing or removing a rule ID invalidates that entry's hash.
+Optional `None` fields are omitted from JSONL and `HashMaterial`, preserving
+the serialized shape and original hash input for unversioned legacy `v0.1.0`
+records. A missing schema version is accepted as legacy; newly produced
+records carry `"0.1.0"`, and unsupported versions are rejected by the writer
+and verifier. Present optional fields are serialized in deterministic order in
+both the persisted line and hash material, so changing them invalidates the
+entry hash.
 The field remains optional for lifecycle events, passthrough/invalid requests,
 and failures that do not originate from a policy rule.
 
@@ -310,14 +313,15 @@ sequenceDiagram
 ```
 
 `JsonlHashChainSink::open` validates an existing log before deriving its next
-sequence and previous-hash state (`crates/deadbolt-core/src/audit.rs:179-241`).
-`record_hashed` appends and flushes (`:244-393`). Verification validates
-newlines, JSON, sequence, previous hashes, node/session lineage, and recomputed
-hashes (`:401-586`); hash material is assembled at `:138-171,635-663`. The
-hash includes all persisted fields other than `entry_hash`, including
-`prev_hash` and the optional `rule_id`. The `#[serde(default)]` and
-`skip_serializing_if` attributes on the optional field allow old JSONL records
-to deserialize and reproduce their original hash material without `rule_id`.
+sequence and previous-hash state (`crates/deadbolt-core/src/audit.rs:198-261`).
+`record_hashed` appends and flushes (`:263-411`). Verification validates
+newlines, JSON, schema versions, sequence, previous hashes, node/session
+lineage, and recomputed hashes (`:428-667`); hash material is assembled at
+`:151-189,717-745`. The hash includes persisted optional fields when present,
+including `rule_id`, `schema_version`, `reason`, and `raw_context_hash`.
+`#[serde(default)]` and `skip_serializing_if` let old unversioned JSONL records
+deserialize and reproduce their original hash material without injecting a
+version or any of the new optional fields.
 
 ## Field-to-sink traceability
 
@@ -331,82 +335,85 @@ numbers below refer to source expressions, not generated artifacts.
 
 | Field | Populated | Consumed / persisted | Status |
 |---|---|---|---|
-| `PolicyDecision::Allow.rule_id` | `crates/deadbolt-core/src/policy.rs:150-152` | Metadata at `policy.rs:31-35`; MCP/HTTP decision branches at `crates/deadbolt-mcp/src/proxy.rs:726-730` and `crates/deadbolt-http/src/proxy.rs:430-440`; copied into both audit entries (`mcp/proxy.rs:818-845`, `http/proxy.rs:674-701`). | `WIRED` to metadata and audit |
-| `PolicyDecision::Deny.reason` | `policy.rs:80-86,130-162` | Metadata `:36-39`; MCP response `crates/deadbolt-mcp/src/proxy.rs:738-775`; not in HTTP denial body or either audit entry. | `WIRED` to MCP/metadata; `DROPPED / UNUSED` in audit and HTTP body |
-| `PolicyDecision::Deny.rule_id` | `policy.rs:80-86,130-162` | Metadata `:36-39`; MCP error details and HTTP denial response (`mcp/proxy.rs:738-775`; `http/proxy.rs:418-430,719-728`); copied into both audit entries. | `WIRED` to response, metadata, and audit |
-| `PolicyDecision::ShadowDeny.reason` | `policy.rs:80-86` | Metadata `:40-45`; proxy branches at `mcp/proxy.rs:732-736` and `http/proxy.rs:445-457` do not put it in audit. | `WIRED` to metadata; `DROPPED / UNUSED` in audit |
-| `PolicyDecision::ShadowDeny.rule_id` | `policy.rs:80-86` | Metadata `:40-45`; proxy branches at MCP `:732-736`, HTTP `:445-457`; copied into both audit entries. | `WIRED` to metadata and audit |
+| `PolicyDecision::Allow.rule_id` | `crates/deadbolt-core/src/policy.rs:150-152` | Metadata at `policy.rs:31-35`; MCP/HTTP decision branches at `crates/deadbolt-mcp/src/proxy.rs:733-738` and `crates/deadbolt-http/src/proxy.rs:433-444`; copied into both audit entries (`mcp/proxy.rs:838-870`, `http/proxy.rs:695-725`). | `WIRED` to metadata and audit |
+| `PolicyDecision::Deny.reason` | `policy.rs:25-26,80-86,130-162` | Metadata `:36-39`; MCP denial and audit handling `crates/deadbolt-mcp/src/proxy.rs:750-785`; HTTP audit branch `crates/deadbolt-http/src/proxy.rs:420-431`; audit builders sanitize before persistence (`core/src/audit.rs:432-449`). | `WIRED` to metadata, MCP response, and sanitized audit reason; omitted from HTTP denial body |
+| `PolicyDecision::Deny.rule_id` | `policy.rs:25-26,80-86,130-162` | Metadata `:36-39`; MCP error details and HTTP denial response (`mcp/proxy.rs:750-785`; `http/proxy.rs:420-431,754-763`); copied into both audit entries. | `WIRED` to response, metadata, and audit |
+| `PolicyDecision::ShadowDeny.reason` | `policy.rs:26,80-86` | Metadata `:40-45`; proxy branches at `mcp/proxy.rs:739-748` and `http/proxy.rs:445-457` pass it to the sanitized audit builders (`mcp/proxy.rs:838-857`; `http/proxy.rs:695-718`). | `WIRED` to metadata and sanitized audit reason |
+| `PolicyDecision::ShadowDeny.rule_id` | `policy.rs:26,80-86` | Metadata `:40-45`; proxy branches at MCP `:739-748`, HTTP `:445-457`; copied into both audit entries. | `WIRED` to metadata and audit |
 | Metadata `decision` | Fixed variant strings in `policy.rs:31-46` | Passed to request mutators by both proxies. | `WIRED`; `HARDCODED DEFAULT` strings are the decision representation |
-| Metadata `rule_id` | Copied from decision in `policy.rs:31-46` | Mutators; enforced MCP denial details (`mcp/proxy.rs:738-775`); also copied into MCP/HTTP audit records. | `WIRED` |
-| Metadata `request_id` | Copied from intent in `policy.rs:31-46` | Mutators; HTTP denial body at `http/proxy.rs:719-728`. | `WIRED` |
-| Metadata `reason` | Copied for deny variants in `policy.rs:36-45` | Mutators and MCP denial response; not HTTP denial body or audit. | `WIRED`; `DROPPED / UNUSED` in HTTP body and audit |
-| `jit_credentials` metadata | Added after allow in `policy.rs:164-187` | HTTP checks mutator credential behavior at `crates/deadbolt-http/src/proxy.rs:457-468`. | `WIRED`; not a `PolicyDecision` field |
+| Metadata `rule_id` | Copied from decision in `policy.rs:31-46` | Mutators; enforced MCP denial details (`mcp/proxy.rs:765-785`); also copied into MCP/HTTP audit records. | `WIRED` |
+| Metadata `request_id` | Copied from intent in `policy.rs:31-46` | Mutators; HTTP denial body at `http/proxy.rs:754-763`. | `WIRED` |
+| Metadata `reason` | Copied for deny variants in `policy.rs:36-45` | Mutators and MCP denial response; persisted through both audit builders as a sanitized category (`mcp/proxy.rs:750-785,838-857`; `http/proxy.rs:420-457,695-718`). | `WIRED` to metadata, MCP response, and sanitized audit; omitted from HTTP denial body |
+| `jit_credentials` metadata | Added after allow in `policy.rs:164-187` | HTTP checks mutator credential behavior at `crates/deadbolt-http/src/proxy.rs:461-472`. | `WIRED`; not a `PolicyDecision` field |
 
 ### Compiler schema: `AgentPolicy`, `PolicySpec`, and `ToolPolicy`
 
 | Field | Populated | Consumed / persisted | Status |
 |---|---|---|---|
-| `AgentPolicy.api_version` | YAML serde, schema `crates/deadbolt-compiler/src/lib.rs:33-41` | No later read found (`:124-158`). | `DROPPED / UNUSED` |
-| `AgentPolicy.kind` | YAML serde, schema `:33-41` | No later read found. | `DROPPED / UNUSED` |
-| `AgentPolicy.metadata.name` | YAML serde, `:56-60` | No later read found. | `DROPPED / UNUSED` |
-| `AgentPolicy.metadata.version` | YAML serde, `:56-60` | No later read found. | `DROPPED / UNUSED` |
-| `AgentPolicy.spec` | YAML serde, `:33-41` | Compiler `:124-158`. | `WIRED` |
-| `PolicySpec.default_action` | YAML serde; enum defaults to `Deny` (`:63-75`) | Compiler emits fixed `default allow := false` at `:136-140`; the field is not read. | `HARDCODED DEFAULT`; field `DROPPED / UNUSED` |
-| `PolicySpec.tools` | YAML serde, `:63-70` | Iterated for validation and generation (`:131-134,189-229,261-309`). | `WIRED` |
-| `PolicySpec.inline_rego` | YAML serde, `:63-70` | Appended if present and nonblank (`:134-140`), then validated (`:150-158`). | `WIRED` |
-| `ToolPolicy.name` | YAML serde, `:79-88` | Checked and emitted to MCP action (`:190-195,270-285,311-317`). | `WIRED` |
-| `ToolPolicy.protocol` | YAML serde, `:79-95` | Protocol validation and rule generation (`:196-209,267-309`). | `WIRED` |
-| `ToolPolicy.http_rules` | YAML serde, `:79-88` | Required/rejected by protocol and read during HTTP rule generation (`:196-209,279-291`). | `WIRED` |
-| `ToolPolicy.argument_constraints` | YAML serde, `:79-88` | Validated and emitted (`:221-229,292-301`). | `WIRED` |
-| `HttpRules.methods` | YAML serde, `:97-104` | Nonempty check, lowercase normalization, action set generation (`:214-219,279-286`). | `WIRED` |
-| `HttpRules.url_pattern` | YAML serde, `:97-104` | Regex validation and Rego resource condition (`:210-213,287-290`). | `WIRED` |
-| `HttpRules.argument_constraints` | YAML serde, `:97-104` | Validation and emitted conditions (`:227-229,299-301`). | `WIRED` |
-| `ArgumentConstraint.eq` | YAML serde, `:107-121` | Operator detection and Rego condition (`:251-259,319-353`). | `WIRED` |
-| `ArgumentConstraint.neq` | YAML serde, `:107-121` | Operator detection and Rego condition (`:251-259,319-353`). | `WIRED` |
-| `ArgumentConstraint.lte` | YAML serde, `:107-121` | Operator detection and Rego condition (`:251-259,319-353`). | `WIRED` |
-| `ArgumentConstraint.gte` | YAML serde, `:107-121` | Operator detection and Rego condition (`:251-259,319-353`). | `WIRED` |
-| `ArgumentConstraint.in_values` | YAML serde, `:107-121` | Operator detection and Rego condition (`:251-259,319-353`). | `WIRED` |
-| `ArgumentConstraint.regex` | YAML serde, `:107-121` | Regex validation and emitted condition (`:238-248,319-353`). | `WIRED` |
-| `ArgumentConstraint.not_contains` | YAML serde, `:107-121` | Operator detection and emitted condition (`:251-259,319-353`). | `WIRED` |
-| `Protocol::Mcp`, `Protocol::Http` | YAML enum, `:90-95` | Validation and generation (`:196-209,267-309`). | `WIRED` |
-| `DefaultAction::Deny` | YAML enum, `:73-75` | Not subsequently read; Rego default is emitted independently (`:136-140`). | `HARDCODED DEFAULT`; enum value `DROPPED / UNUSED` |
+| `AgentPolicy.schema_version` | Optional YAML `schemaVersion` via serde default (`crates/deadbolt-compiler/src/lib.rs:33-36`) | `validate_policy` accepts absent or `"0.1.0"` and rejects other values (`:191-198`); applied by `compile_yaml` (`:126-161`). | `WIRED`; legacy and current versions accepted, unsupported versions rejected |
+| `AgentPolicy.api_version` | YAML serde, schema `crates/deadbolt-compiler/src/lib.rs:33-42` | No later read found (`:126-161`). | `DROPPED / UNUSED` |
+| `AgentPolicy.kind` | YAML serde, schema `:33-42` | No later read found. | `DROPPED / UNUSED` |
+| `AgentPolicy.metadata.name` | YAML serde, `:58-62` | No later read found. | `DROPPED / UNUSED` |
+| `AgentPolicy.metadata.version` | YAML serde, `:58-62` | No later read found. | `DROPPED / UNUSED` |
+| `AgentPolicy.spec` | YAML serde, `:33-42` | Compiler `:126-161`. | `WIRED` |
+| `PolicySpec.default_action` | YAML serde; enum defaults to `Deny` (`:65-77`) | Compiler emits fixed `default allow := false` at `:138-139`; the field is not read. | `HARDCODED DEFAULT`; field `DROPPED / UNUSED` |
+| `PolicySpec.tools` | YAML serde, `:65-72` | Iterated for validation and generation (`:139,199-238,270-318`). | `WIRED` |
+| `PolicySpec.inline_rego` | YAML serde, `:65-72` | Appended if present and nonblank (`:142-148`), then validated (`:150-160`). | `WIRED` |
+| `ToolPolicy.name` | YAML serde, `:81-90` | Checked and emitted to MCP action (`:200-203,270-291,311-318`). | `WIRED` |
+| `ToolPolicy.protocol` | YAML serde, `:81-97` | Protocol validation and rule generation (`:205-217,270-318`). | `WIRED` |
+| `ToolPolicy.http_rules` | YAML serde, `:81-90` | Required/rejected by protocol and read during HTTP rule generation (`:205-218,291-303`). | `WIRED` |
+| `ToolPolicy.argument_constraints` | YAML serde, `:81-90` | Validated and emitted (`:227-237,328-362`). | `WIRED` |
+| `HttpRules.methods` | YAML serde, `:99-106` | Nonempty check, lowercase normalization, action set generation (`:223-227,291-296`). | `WIRED` |
+| `HttpRules.url_pattern` | YAML serde, `:99-106` | Regex validation and Rego resource condition (`:219-222,296-300`). | `WIRED` |
+| `HttpRules.argument_constraints` | YAML serde, `:99-106` | Validation and emitted conditions (`:233-237,328-362`). | `WIRED` |
+| `ArgumentConstraint.eq` | YAML serde, `:109-123` | Operator detection and Rego condition (`:260-268,328-362`). | `WIRED` |
+| `ArgumentConstraint.neq` | YAML serde, `:109-123` | Operator detection and Rego condition (`:260-268,328-362`). | `WIRED` |
+| `ArgumentConstraint.lte` | YAML serde, `:109-123` | Operator detection and Rego condition (`:260-268,328-362`). | `WIRED` |
+| `ArgumentConstraint.gte` | YAML serde, `:109-123` | Operator detection and Rego condition (`:260-268,328-362`). | `WIRED` |
+| `ArgumentConstraint.in_values` | YAML `in` via `#[serde(rename = "in")]`, Rust field `in_values` (`:118-119`) | Operator detection and Rego condition (`:260-268,328-362`). | `WIRED` |
+| `ArgumentConstraint.regex` | YAML serde, `:109-123` | Regex validation and emitted condition (`:241-257,328-362`). | `WIRED` |
+| `ArgumentConstraint.not_contains` | YAML `not_contains` (no serde rename; `notContains` is not accepted; Rust field `not_contains`, `:122-123`) | Operator detection and emitted condition (`:260-268,328-362`). | `WIRED` |
+| `Protocol::Mcp`, `Protocol::Http` | YAML enum, `:92-97` | Validation and generation (`:205-217,270-318`). | `WIRED` |
+| `DefaultAction::Deny` | YAML enum, `:75-77` | Not subsequently read; Rego default is emitted independently (`:138-139`). | `HARDCODED DEFAULT`; enum value `DROPPED / UNUSED` |
 
 `CompilerError` variants and source are at
 `crates/deadbolt-compiler/src/lib.rs:12-30`; `ApiVersion`, `AgentPolicyKind`,
-and `PolicyMetadata` declarations are at `:43-60`.
+and `PolicyMetadata` declarations are at `:45-62`.
 
 ### Canonical intent and persisted audit record
 
 | Field | Populated | Consumed / persisted | Status |
 |---|---|---|---|
-| `CanonicalIntent.request_id` | MCP `crates/deadbolt-mcp/src/proxy.rs:921-952`; HTTP `crates/deadbolt-http/src/proxy.rs:369-382` | Evaluator/metadata `crates/deadbolt-core/src/policy.rs:31-46,114-125`; audit builders in MCP `:818-845` and HTTP `:674-701`. | `WIRED` |
+| `CanonicalIntent.request_id` | MCP `crates/deadbolt-mcp/src/proxy.rs:965-982`; HTTP `crates/deadbolt-http/src/proxy.rs:369-382` | Evaluator/metadata `crates/deadbolt-core/src/policy.rs:31-46,114-125`; audit builders in MCP `:838-870` and HTTP `:695-725`. | `WIRED` |
 | `CanonicalIntent.timestamp` | Intent constructors above | Evaluator RFC3339 input (`policy.rs:114-125`) and audit builders. | `WIRED` |
-| `CanonicalIntent.actor` | MCP intent helper `mcp/proxy.rs:921-952`; HTTP fixed `"http-client"` at `http/proxy.rs:369-382` | Evaluator and audit. | `WIRED`; HTTP actor is `HARDCODED DEFAULT` |
+| `CanonicalIntent.actor` | MCP intent helper `mcp/proxy.rs:965-982`; HTTP fixed `"http-client"` at `http/proxy.rs:369-382` | Evaluator and audit. | `WIRED`; HTTP actor is `HARDCODED DEFAULT` |
 | `CanonicalIntent.protocol` | MCP/HTTP intent helpers | Evaluator and audit. | `WIRED` |
-| `CanonicalIntent.tool_name` | MCP sets for tool calls (`mcp/proxy.rs:592-626`); HTTP sets `None` (`http/proxy.rs:369-382`) | Evaluator and audit. | `WIRED` when present; `None` is protocol-specific |
-| `CanonicalIntent.action` | MCP derives method/action (`mcp/proxy.rs:592-626`); HTTP lowercases method (`http/proxy.rs:369-382`) | Evaluator and audit. | `WIRED` |
-| `CanonicalIntent.resource` | MCP arguments/URI (`mcp/proxy.rs:592-626,955-977`); HTTP URI path (`http/proxy.rs:369-382`) | Canonicalization `crates/deadbolt-core/src/intent.rs:45-61`, policy and audit. | `WIRED` |
-| `CanonicalIntent.parameters` | MCP request data (`mcp/proxy.rs:592-626`); HTTP body (`http/proxy.rs:369-382,748-760`) | Evaluator `policy.rs:114-125`; telemetry `intent.rs:30-42`. | `WIRED` |
-| `CanonicalIntent.raw_context_hash` | MCP raw request and HTTP body hash (`mcp/proxy.rs:921-952`; `http/proxy.rs:369-382`) | Evaluator input `policy.rs:114-125`; no `AuditEntry` field. | `WIRED` to policy; `DROPPED / UNUSED` in audit |
-| `AuditEntry.timestamp` | MCP `mcp/proxy.rs:818-845`; HTTP `http/proxy.rs:674-701` | Audit line and hash material (`crates/deadbolt-core/src/audit.rs:98-171,340-365,635-663`). | `WIRED` |
+| `CanonicalIntent.tool_name` | MCP sets for tool calls (`mcp/proxy.rs:572-632`); HTTP sets `None` (`http/proxy.rs:369-382`) | Evaluator and audit. | `WIRED` when present; `None` is protocol-specific |
+| `CanonicalIntent.action` | MCP derives the action at `mcp/proxy.rs:620-622` using `tool_action` (`:1009-1016`); HTTP lowercases the method (`http/proxy.rs:369-382`) | Evaluator and audit. | `WIRED` |
+| `CanonicalIntent.resource` | MCP uses tool arguments and resource reads (`mcp/proxy.rs:565-648,985-1007`); HTTP URI path (`http/proxy.rs:369-382`) | Canonicalization `crates/deadbolt-core/src/intent.rs:45-61`, policy and audit. | `WIRED` |
+| `CanonicalIntent.parameters` | MCP request data (`mcp/proxy.rs:565-648`); HTTP body (`http/proxy.rs:369-379,783-795`) | Evaluator `policy.rs:114-125`; telemetry `intent.rs:30-42`. | `WIRED` |
+| `CanonicalIntent.raw_context_hash` | MCP raw-request SHA-256 (`mcp/proxy.rs:965-982`); HTTP method/URI/body digest (`http/proxy.rs:369-379,769-781`) | Evaluator input `policy.rs:114-125`; both audit builders copy the digest (`mcp/proxy.rs:838-870`; `http/proxy.rs:695-725`). | `WIRED` to policy and persisted audit |
+| `AuditEntry.timestamp` | MCP `mcp/proxy.rs:838-870`; HTTP `http/proxy.rs:695-725` | Audit line and hash material (`crates/deadbolt-core/src/audit.rs:105-189,357-383,717-745`). | `WIRED` |
 | `AuditEntry.request_id` | Both audit builders above | Persisted and hashed at audit locations above. | `WIRED` |
 | `AuditEntry.actor` | Both audit builders | Persisted and hashed. | `WIRED` |
 | `AuditEntry.protocol` | Both audit builders | Persisted and hashed. | `WIRED` |
 | `AuditEntry.tool_name` | Both audit builders | Persisted and hashed. | `WIRED` |
 | `AuditEntry.action` | Both audit builders | Persisted and hashed. | `WIRED` |
 | `AuditEntry.resource` | Both audit builders | Persisted and hashed. | `WIRED` |
-| `AuditEntry.decision` | Both audit builders; MCP denial path records the stable category `"deny"` (`mcp/proxy.rs:746-758`) | Persisted and hashed through `audit.rs:98-171,340-365,635-663`. | `WIRED`; rule ID is a separate field |
-| `AuditEntry.shadow_telemetry` | Only in shadow mode: MCP `mcp/proxy.rs:831-834`; HTTP `http/proxy.rs:685-692`; generated by `core/src/intent.rs:25-42` | Persisted and hashed at `audit.rs:98-171,340-365,635-663`. | `WIRED` conditionally |
-| `AuditEntry.node_id` | Initialized `None` by builders (`mcp/proxy.rs:835-845`; `http/proxy.rs:693-701`); populated by lineage when enabled (`core/src/lineage.rs:107-126`) | Validated, persisted, hashed (`audit.rs:261-365,588-663`). | `WIRED` conditionally |
+| `AuditEntry.decision` | Both audit builders; MCP denial path records the stable category `"deny"` (`mcp/proxy.rs:765-785`) | Persisted and hashed through `audit.rs:105-189,357-383,717-745`. | `WIRED`; rule ID is a separate field |
+| `AuditEntry.shadow_telemetry` | Only in shadow mode: MCP `mcp/proxy.rs:860-862`; HTTP `http/proxy.rs:720-725`; generated by `core/src/intent.rs:25-42` | Persisted and hashed at `audit.rs:105-189,357-383,717-745`. | `WIRED` conditionally |
+| `AuditEntry.node_id` | Initialized `None` by builders (`mcp/proxy.rs:863-870`; `http/proxy.rs:721-729`); populated by lineage when enabled (`core/src/lineage.rs:107-126`) | Validated, persisted, hashed (`audit.rs:280-383,605-745`). | `WIRED` conditionally |
 | `AuditEntry.node_seq_num` | Same builders; lineage `lineage.rs:107-126` | Validated, persisted, hashed. | `WIRED` conditionally |
 | `AuditEntry.node_prev_hash` | Same builders; lineage `lineage.rs:107-126` | Validated, persisted, hashed. | `WIRED` conditionally |
-| `AuditEntry.agent_id` | Initialized `None`; lineage session may populate (`lineage.rs:107-126`) | Persisted/hashed (`audit.rs:261-365,588-663`). | `WIRED` conditionally |
+| `AuditEntry.agent_id` | Initialized `None`; lineage session may populate (`lineage.rs:107-126`) | Persisted/hashed (`audit.rs:280-383,605-745`). | `WIRED` conditionally |
 | `AuditEntry.session_id` | Initialized `None`; lineage session may populate | Persisted/hashed and checked for continuity. | `WIRED` conditionally |
 | `AuditEntry.session_seq` | Initialized `None`; lineage may populate | Persisted/hashed and checked for continuity. | `WIRED` conditionally |
 | `AuditEntry.prev_session_hash` | Initialized `None`; lineage may populate | Persisted/hashed and checked for continuity. | `WIRED` conditionally |
 | `AuditEntry.pid` | Initialized `None`; lineage may populate | Persisted/hashed. | `WIRED` conditionally |
-| `AuditEntry.rule_id` | Optional field at `audit.rs:33`; populated from policy decisions in MCP `proxy.rs:726-775,818-845` and HTTP `proxy.rs:420-457,674-701`; lifecycle/non-policy events use `None`. | Optional `AuditLogLine` field (`audit.rs:110`), copied at `:343`, and included in `HashMaterial` and hash reconstruction (`:150,646`). | `WIRED`; omitted for `None`, included in the hash when present |
-| `AuditEntry.reason` / `raw_context_hash` | Fields do not exist in `audit.rs:22-58`. | Not in JSONL/hash material. | Missing / `DROPPED / UNUSED` decision and intent metadata |
+| `AuditEntry.rule_id` | Optional field at `audit.rs:34`; populated from policy decisions in MCP `proxy.rs:733-785,838-870` and HTTP `proxy.rs:420-457,695-725`; lifecycle/non-policy events use `None`. | Optional `AuditLogLine` field (`audit.rs:117`), copied at `:357-383`, and included in `HashMaterial` and reconstruction (`:163,717-745`). | `WIRED`; omitted for `None`, included in the hash when present |
+| `AuditEntry.schema_version` | Optional field at `audit.rs:36`; proxies set `"0.1.0"` (`mcp/proxy.rs:855`; `http/proxy.rs:716`); lifecycle entries also set it (`core/lineage.rs:159`). | Persisted at `AuditLogLine.schema_version` (`audit.rs:119`) and hashed through `HashMaterial.schema_version` (`:165,717-745`). Writers and verifiers accept absent legacy `v0.1.0` or `"0.1.0"` and reject other versions (`:292-297,605-612,663-667`). | `WIRED`; legacy-optional and version-validated |
+| `AuditEntry.reason` | Optional field at `audit.rs:38`; populated from deny/shadow-deny decisions and sanitized (`mcp/proxy.rs:739-762,856`; `http/proxy.rs:420-457,717`; sanitizer `audit.rs:432-449`). | Persisted at `AuditLogLine.reason` (`audit.rs:121`) and hashed through `HashMaterial.reason` (`:167,717-745`); `None` for allow and non-policy events. | `WIRED` for deny and shadow-deny; optional and hash-protected |
+| `AuditEntry.raw_context_hash` | Optional field at `audit.rs:40`; copied from `CanonicalIntent` in MCP and HTTP builders (`mcp/proxy.rs:857`; `http/proxy.rs:718`); lifecycle entries use `None` (`core/lineage.rs:161`). | Persisted at `AuditLogLine.raw_context_hash` (`audit.rs:123`) and hashed through `HashMaterial.raw_context_hash` (`:169,717-745`). | `WIRED` for intent records; optional and hash-protected |
 
 ### Request and context structs
 

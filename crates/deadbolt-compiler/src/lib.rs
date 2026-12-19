@@ -31,6 +31,8 @@ pub enum CompilerError {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentPolicy {
+    #[serde(default, rename = "schemaVersion")]
+    pub schema_version: Option<String>,
     #[serde(rename = "apiVersion")]
     pub api_version: ApiVersion,
     pub kind: AgentPolicyKind,
@@ -187,6 +189,13 @@ fn reject_commercial_fields(value: &serde_yaml::Value) -> Result<(), CompilerErr
 }
 
 fn validate_policy(policy: &AgentPolicy) -> Result<(), CompilerError> {
+    if let Some(version) = &policy.schema_version
+        && version != "0.1.0"
+    {
+        return Err(CompilerError::InvalidPolicy(format!(
+            "unsupported schemaVersion {version:?}; expected \"0.1.0\""
+        )));
+    }
     for (tool_index, tool) in policy.spec.tools.iter().enumerate() {
         if tool.name.trim().is_empty() {
             return Err(CompilerError::InvalidPolicy(format!(
@@ -395,6 +404,28 @@ spec:
         let yaml = format!("\u{feff}{VALID_POLICY}");
 
         assert!(compile_yaml(&yaml)?.contains("package deadbolt.authz"));
+        Ok(())
+    }
+
+    #[test]
+    fn validates_optional_policy_schema_version() -> Result<(), Box<dyn std::error::Error>> {
+        assert!(compile_yaml(VALID_POLICY)?.contains("package deadbolt.authz"));
+        let versioned = VALID_POLICY.replace(
+            "apiVersion: deadbolt.io/v1alpha1",
+            "schemaVersion: \"0.1.0\"\napiVersion: deadbolt.io/v1alpha1",
+        );
+        assert!(compile_yaml(&versioned)?.contains("package deadbolt.authz"));
+
+        for version in ["9.9.9", "not-a-version", ""] {
+            let invalid = VALID_POLICY.replace(
+                "apiVersion: deadbolt.io/v1alpha1",
+                &format!("schemaVersion: \"{version}\"\napiVersion: deadbolt.io/v1alpha1"),
+            );
+            assert!(matches!(
+                compile_yaml(&invalid),
+                Err(CompilerError::InvalidPolicy(_))
+            ));
+        }
         Ok(())
     }
 

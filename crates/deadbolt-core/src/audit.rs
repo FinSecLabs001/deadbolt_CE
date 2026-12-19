@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::error::DeadboltError;
 
 const INITIAL_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+const AUDIT_SCHEMA_VERSION: &str = "0.1.0";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AuditEntry {
@@ -31,6 +32,12 @@ pub struct AuditEntry {
     pub decision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_context_hash: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -108,6 +115,12 @@ struct AuditLogLine {
     decision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schema_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_context_hash: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -148,6 +161,12 @@ struct HashMaterial<'a> {
     decision: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     rule_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema_version: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_context_hash: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shadow_telemetry: Option<&'a serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -270,6 +289,11 @@ impl JsonlHashChainSink {
                 self.path.display()
             )));
         }
+        validate_schema_version(entry.schema_version.as_deref()).map_err(|version| {
+            DeadboltError::AuditChainIntegrity(format!(
+                "unsupported audit schema version: {version}"
+            ))
+        })?;
 
         let next_sequence = state.next_sequence.checked_add(1).ok_or_else(|| {
             DeadboltError::AuditChainIntegrity(
@@ -341,6 +365,9 @@ impl JsonlHashChainSink {
             resource: entry.resource,
             decision: entry.decision,
             rule_id: entry.rule_id,
+            schema_version: entry.schema_version,
+            reason: entry.reason,
+            raw_context_hash: entry.raw_context_hash,
             shadow_telemetry: entry.shadow_telemetry,
             node_id: entry.node_id,
             node_seq_num: entry.node_seq_num,
@@ -400,6 +427,48 @@ impl JsonlHashChainSink {
 
 pub async fn verify_audit_log(path: impl AsRef<Path>) -> Result<(), DeadboltError> {
     validate_audit_log(path.as_ref(), false).await.map(|_| ())
+}
+
+pub fn sanitize_policy_reason(reason: &str) -> String {
+    const SAFE_REASONS: [&str; 5] = [
+        "allow rule is undefined for this input",
+        "policy evaluation returned false",
+        "allow rule did not evaluate to a boolean",
+        "allow query produced more than one expression",
+        "allow query produced more than one value",
+    ];
+
+    if SAFE_REASONS.contains(&reason) {
+        return reason.to_owned();
+    }
+    if reason.starts_with("policy could not be loaded: ") {
+        return "policy could not be loaded".to_owned();
+    }
+    if reason.starts_with("policy evaluation failed: ") {
+        return "policy evaluation failed".to_owned();
+    }
+    "policy denied (reason redacted)".to_owned()
+}
+
+#[cfg(test)]
+mod reason_tests {
+    use super::sanitize_policy_reason;
+
+    #[test]
+    fn redacts_unrecognized_and_dynamic_reason_details() {
+        assert_eq!(
+            sanitize_policy_reason("policy evaluation returned false"),
+            "policy evaluation returned false"
+        );
+        assert_eq!(
+            sanitize_policy_reason("policy evaluation failed: token=credential"),
+            "policy evaluation failed"
+        );
+        assert_eq!(
+            sanitize_policy_reason("credential value was secret"),
+            "policy denied (reason redacted)"
+        );
+    }
 }
 
 struct ValidatedLog {
@@ -533,6 +602,12 @@ async fn validate_audit_log(
 
         let line: AuditLogLine = serde_json::from_slice(&buffer)
             .map_err(|error| line_error(line_number, format!("invalid JSON entry: {error}")))?;
+        validate_schema_version(line.schema_version.as_deref()).map_err(|version| {
+            line_error(
+                line_number,
+                format!("unsupported schema version: {version}"),
+            )
+        })?;
         if line.sequence != expected_sequence {
             return Err(line_error(
                 line_number,
@@ -583,6 +658,13 @@ async fn validate_audit_log(
         lines,
         node_id,
     })
+}
+
+fn validate_schema_version(version: Option<&str>) -> Result<(), &str> {
+    match version {
+        None | Some(AUDIT_SCHEMA_VERSION) => Ok(()),
+        Some(version) => Err(version),
+    }
 }
 
 fn validate_lineage_fields(line: &AuditLogLine) -> Result<(), &'static str> {
@@ -644,6 +726,9 @@ fn calculate_hash(line: &AuditLogLine) -> Result<String, DeadboltError> {
         resource: &line.resource,
         decision: &line.decision,
         rule_id: line.rule_id.as_deref(),
+        schema_version: line.schema_version.as_deref(),
+        reason: line.reason.as_deref(),
+        raw_context_hash: line.raw_context_hash.as_deref(),
         shadow_telemetry: line.shadow_telemetry.as_ref(),
         node_id: line.node_id.as_deref(),
         node_seq_num: line.node_seq_num,
@@ -674,8 +759,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        AuditEntry, AuditSink, INITIAL_HASH, JsonlHashChainSink, verify_audit_log,
-        verify_audit_logs,
+        AUDIT_SCHEMA_VERSION, AuditEntry, AuditSink, INITIAL_HASH, JsonlHashChainSink,
+        verify_audit_log, verify_audit_logs,
     };
     use crate::error::DeadboltError;
 
@@ -690,6 +775,9 @@ mod tests {
             resource: "data/file".to_owned(),
             decision: "allow".to_owned(),
             rule_id: None,
+            schema_version: Some(AUDIT_SCHEMA_VERSION.to_owned()),
+            reason: None,
+            raw_context_hash: None,
             shadow_telemetry: None,
             node_id: None,
             node_seq_num: None,
@@ -846,6 +934,7 @@ mod tests {
         let directory = tempdir()?;
         let path = directory.path().join("legacy.jsonl");
         let mut legacy = entry("legacy");
+        legacy.schema_version = None;
         legacy.timestamp = "2020-01-01T00:00:00Z".parse()?;
         legacy.request_id = Uuid::nil();
         let expected = concat!(
@@ -939,6 +1028,108 @@ mod tests {
                         && message.contains("entry hash does not match")
             ));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn version_reason_context_and_rule_id_are_hashed_on_disk()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let path = directory.path().join("versioned.jsonl");
+        let mut denied = entry("audit-client");
+        denied.decision = "deny".to_owned();
+        denied.rule_id = Some("default_deny".to_owned());
+        denied.reason = Some("policy evaluation returned false".to_owned());
+        denied.raw_context_hash = Some("a".repeat(64));
+        let expected = denied.clone();
+        {
+            let sink = JsonlHashChainSink::open(&path).await?;
+            sink.record(denied).await?;
+        }
+
+        let contents = tokio::fs::read_to_string(&path).await?;
+        let record: serde_json::Value = serde_json::from_str(contents.trim())?;
+        assert_eq!(
+            record["timestamp"]
+                .as_str()
+                .ok_or("timestamp is not a string")?
+                .parse::<chrono::DateTime<Utc>>()?,
+            expected.timestamp
+        );
+        assert_eq!(record["request_id"], expected.request_id.to_string());
+        assert_eq!(record["actor"], expected.actor);
+        assert_eq!(record["protocol"], expected.protocol);
+        assert_eq!(record["tool_name"], serde_json::Value::Null);
+        assert_eq!(record["action"], expected.action);
+        assert_eq!(record["resource"], expected.resource);
+        assert_eq!(record["decision"], expected.decision);
+        assert_eq!(record["rule_id"], "default_deny");
+        assert_eq!(record["schema_version"], "0.1.0");
+        assert_eq!(record["reason"], "policy evaluation returned false");
+        assert_eq!(record["raw_context_hash"], "a".repeat(64));
+        for field in [
+            "node_id",
+            "node_seq_num",
+            "node_prev_hash",
+            "agent_id",
+            "session_id",
+            "session_seq",
+            "prev_session_hash",
+            "pid",
+        ] {
+            assert_eq!(record.get(field), None, "{field} should be absent");
+        }
+        let verification = verify_audit_logs(std::slice::from_ref(&path)).await;
+        assert!(verification.is_ok(), "{verification:?}");
+
+        for (field, value) in [
+            ("schema_version", "9.9.9"),
+            ("reason", "changed reason"),
+            ("raw_context_hash", &"b".repeat(64)),
+            ("rule_id", "changed_rule"),
+        ] {
+            let mut mutated: serde_json::Value = serde_json::from_str(contents.trim())?;
+            mutated[field] = serde_json::Value::String(value.to_owned());
+            let tampered_path = directory.path().join(format!("tampered-{field}.jsonl"));
+            tokio::fs::write(
+                &tampered_path,
+                format!("{}\n", serde_json::to_string(&mutated)?),
+            )
+            .await?;
+            assert!(
+                verify_audit_logs(std::slice::from_ref(&tampered_path))
+                    .await
+                    .is_err(),
+                "tampering with {field} must fail verification"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_unversioned_and_versioned_records_verify_together()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let path = directory.path().join("mixed-schema-versions.jsonl");
+        let mut legacy = entry("legacy");
+        legacy.schema_version = None;
+        {
+            let sink = JsonlHashChainSink::open(&path).await?;
+            sink.record(legacy).await?;
+        }
+        {
+            let sink = JsonlHashChainSink::open(&path).await?;
+            sink.record(entry("versioned")).await?;
+        }
+        let contents = tokio::fs::read_to_string(&path).await?;
+        let records: Vec<serde_json::Value> = contents
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert!(records[0].get("schema_version").is_none());
+        assert_eq!(records[1]["schema_version"], "0.1.0");
+        let verification = verify_audit_logs(std::slice::from_ref(&path)).await;
+        assert!(verification.is_ok(), "{verification:?}");
         Ok(())
     }
 }

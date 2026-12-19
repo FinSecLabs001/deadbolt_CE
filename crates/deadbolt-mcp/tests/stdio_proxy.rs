@@ -16,10 +16,69 @@ use deadbolt_core::{
 use ed25519_dalek::SigningKey;
 use secrecy::SecretString;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
 };
+use uuid::Uuid;
+
+fn raw_hash(raw: &[u8]) -> String {
+    hex::encode(Sha256::digest(raw))
+}
+
+struct ExpectedMcpAudit<'a> {
+    decision: &'a str,
+    rule_id: &'a str,
+    reason: Option<&'a str>,
+    tool_name: &'a str,
+    action: &'a str,
+    resource: &'a str,
+    raw_context_hash: &'a str,
+}
+
+fn assert_mcp_audit_fields(
+    entry: &Value,
+    expected: ExpectedMcpAudit<'_>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let timestamp = entry["timestamp"]
+        .as_str()
+        .ok_or("timestamp is not a string")?;
+    let parsed_timestamp = chrono::DateTime::parse_from_rfc3339(timestamp)?;
+    assert_eq!(
+        parsed_timestamp.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        timestamp
+    );
+    let request_id = Uuid::parse_str(
+        entry["request_id"]
+            .as_str()
+            .ok_or("request_id is not a string")?,
+    )?;
+    assert_eq!(entry["request_id"], request_id.to_string());
+    assert_eq!(entry["actor"], "mcp-client");
+    assert_eq!(entry["protocol"], "mcp");
+    assert_eq!(entry["tool_name"], expected.tool_name);
+    assert_eq!(entry["action"], expected.action);
+    assert_eq!(entry["resource"], expected.resource);
+    assert_eq!(entry["decision"], expected.decision);
+    assert_eq!(entry["rule_id"], expected.rule_id);
+    assert_eq!(entry["reason"].as_str(), expected.reason);
+    assert_eq!(entry["raw_context_hash"], expected.raw_context_hash);
+    assert_eq!(entry["schema_version"], "0.1.0");
+    for field in [
+        "node_id",
+        "node_seq_num",
+        "node_prev_hash",
+        "agent_id",
+        "session_id",
+        "session_seq",
+        "prev_session_hash",
+        "pid",
+    ] {
+        assert_eq!(entry.get(field), None, "{field} should be absent");
+    }
+    Ok(())
+}
 
 struct TestMutator {
     calls: AtomicUsize,
@@ -619,15 +678,38 @@ async fn allowed_tool_reaches_child_and_denied_tool_is_blocked()
         .iter()
         .find(|entry| entry["request_id"] == denied_request_id)
         .ok_or("denied-id has no audit entry")?;
-    assert_eq!(denied_entry["decision"], "deny");
-    assert_eq!(denied_entry["rule_id"], denied_rule_id);
+    assert_eq!(denied_rule_id, "default_deny");
+    assert_mcp_audit_fields(
+        denied_entry,
+        ExpectedMcpAudit {
+            decision: "deny",
+            rule_id: "default_deny",
+            reason: Some("policy evaluation returned false"),
+            tool_name: "delete_file",
+            action: "delete",
+            resource: "data/secret",
+            raw_context_hash: &raw_hash(denied_request.as_bytes()),
+        },
+    )?;
     let allowed_entries: Vec<&Value> = entries
         .iter()
         .filter(|entry| entry["decision"] == "allow")
         .collect();
     assert_eq!(allowed_entries.len(), 1);
-    assert_eq!(allowed_entries[0]["rule_id"], "deadbolt.authz.allow");
-    verify_audit_log(&audit_path).await?;
+    assert_mcp_audit_fields(
+        allowed_entries[0],
+        ExpectedMcpAudit {
+            decision: "allow",
+            rule_id: "deadbolt.authz.allow",
+            reason: None,
+            tool_name: "read_file",
+            action: "read",
+            resource: "data/safe",
+            raw_context_hash: &raw_hash(allowed_request.as_bytes()),
+        },
+    )?;
+    let verification = verify_audit_logs(std::slice::from_ref(&audit_path)).await;
+    assert!(verification.is_ok(), "{verification:?}");
     Ok(())
 }
 
@@ -705,8 +787,30 @@ async fn mutates_only_authorized_tool_calls_before_forwarding()
                 "data/file"
             );
             assert!(!entries[1].to_string().contains("injected-token"));
+            if tool == "delete_file" {
+                let shadow = entries
+                    .iter()
+                    .find(|entry| entry["decision"] == "shadow_deny")
+                    .ok_or("shadow-denied call has no audit entry")?;
+                let raw_request = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"{tool}\",\"arguments\":{{\"path\":\"data/file\"}}}}}}"
+                );
+                assert_mcp_audit_fields(
+                    shadow,
+                    ExpectedMcpAudit {
+                        decision: "shadow_deny",
+                        rule_id: "default_deny",
+                        reason: Some("policy evaluation returned false"),
+                        tool_name: "delete_file",
+                        action: "delete",
+                        resource: "data/file",
+                        raw_context_hash: &raw_hash(raw_request.as_bytes()),
+                    },
+                )?;
+            }
         }
-        verify_audit_log(&audit_path).await?;
+        let verification = verify_audit_logs(std::slice::from_ref(&audit_path)).await;
+        assert!(verification.is_ok(), "{verification:?}");
     }
     Ok(())
 }

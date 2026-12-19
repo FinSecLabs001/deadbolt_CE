@@ -7,7 +7,7 @@ use chrono::Utc;
 use deadbolt_core::{
     AuditEntry, AuditSink, CanonicalIntent, DeadboltError, FilePathGuard, LineageSession,
     NodeSigner, NoopRequestMutator, PolicyDecision, PolicyEvaluator, QuotaManager, RequestMutator,
-    SecretBroker, SessionHandoffToken,
+    SecretBroker, SessionHandoffToken, sanitize_policy_reason,
 };
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
@@ -318,6 +318,7 @@ impl McpStdioProxy {
                     &intent,
                     "session_token_verification_unavailable",
                     "session-token verification is unavailable".to_owned(),
+                    None,
                     &output,
                 )
                 .await?;
@@ -434,6 +435,7 @@ impl McpStdioProxy {
                             &intent,
                             "path_traversal",
                             error.to_string(),
+                            None,
                             &output,
                         )
                         .await?;
@@ -547,7 +549,7 @@ impl McpStdioProxy {
             Ok(McpOperation::PassThrough) => {
                 let intent = intent_for_passthrough(request, request_id, raw_request);
                 self.audit_sink
-                    .record(self.audit_entry(&intent, "passthrough", None))
+                    .record(self.audit_entry(&intent, "passthrough", None, None))
                     .await?;
                 Ok(Some(None))
             }
@@ -568,7 +570,7 @@ impl McpStdioProxy {
                         raw_request,
                     );
                     intent.tool_name = Some(params.name);
-                    self.deny_request(request, &intent, rule_id, error.to_string(), output)
+                    self.deny_request(request, &intent, rule_id, error.to_string(), None, output)
                         .await?;
                     return Ok(None);
                 }
@@ -586,6 +588,7 @@ impl McpStdioProxy {
                         &intent,
                         "path_traversal",
                         error.to_string(),
+                        None,
                         output,
                     )
                     .await?;
@@ -607,6 +610,7 @@ impl McpStdioProxy {
                             &intent,
                             "invalid_tool_resource",
                             reason,
+                            None,
                             output,
                         )
                         .await?;
@@ -656,6 +660,7 @@ impl McpStdioProxy {
                         "MCP method {:?} is not permitted by this proxy",
                         request.method
                     ),
+                    None,
                     output,
                 )
                 .await?;
@@ -670,7 +675,7 @@ impl McpStdioProxy {
                     raw_request,
                 );
                 self.audit_sink
-                    .record(self.audit_entry(&intent, "invalid_request", None))
+                    .record(self.audit_entry(&intent, "invalid_request", None, None))
                     .await?;
                 self.write_error(output, response_id(request), -32602, reason, None)
                     .await?;
@@ -696,6 +701,7 @@ impl McpStdioProxy {
                     &intent,
                     "path_canonicalization",
                     error.to_string(),
+                    None,
                     output,
                 )
                 .await?;
@@ -715,6 +721,7 @@ impl McpStdioProxy {
                     &canonical_intent,
                     "policy_evaluation",
                     error.to_string(),
+                    None,
                     output,
                 )
                 .await?;
@@ -725,19 +732,31 @@ impl McpStdioProxy {
         match decision {
             PolicyDecision::Allow { rule_id } => {
                 self.audit_sink
-                    .record(self.audit_entry(&canonical_intent, "allow", Some(&rule_id)))
+                    .record(self.audit_entry(&canonical_intent, "allow", Some(&rule_id), None))
                     .await?;
                 Ok(Some(decision_meta))
             }
-            PolicyDecision::ShadowDeny { rule_id, .. } => {
+            PolicyDecision::ShadowDeny { reason, rule_id } => {
                 self.audit_sink
-                    .record(self.audit_entry(&canonical_intent, "shadow_deny", Some(&rule_id)))
+                    .record(self.audit_entry(
+                        &canonical_intent,
+                        "shadow_deny",
+                        Some(&rule_id),
+                        Some(&reason),
+                    ))
                     .await?;
                 Ok(Some(decision_meta))
             }
             PolicyDecision::Deny { reason, rule_id } => {
-                self.deny_request(request, &canonical_intent, &rule_id, reason, output)
-                    .await?;
+                self.deny_request(
+                    request,
+                    &canonical_intent,
+                    &rule_id,
+                    reason.clone(),
+                    Some(&reason),
+                    output,
+                )
+                .await?;
                 Ok(None)
             }
         }
@@ -749,13 +768,14 @@ impl McpStdioProxy {
         intent: &CanonicalIntent,
         rule_id: &str,
         reason: String,
+        audit_reason: Option<&str>,
         output: &Arc<Mutex<W>>,
     ) -> Result<(), DeadboltError>
     where
         W: AsyncWrite + Unpin + Send,
     {
         self.audit_sink
-            .record(self.audit_entry(intent, "deny", Some(rule_id)))
+            .record(self.audit_entry(intent, "deny", Some(rule_id), audit_reason))
             .await?;
 
         if request.id.is_some() {
@@ -820,6 +840,7 @@ impl McpStdioProxy {
         intent: &CanonicalIntent,
         decision: &str,
         rule_id: Option<&str>,
+        reason: Option<&str>,
     ) -> AuditEntry {
         AuditEntry {
             timestamp: intent.timestamp,
@@ -831,6 +852,9 @@ impl McpStdioProxy {
             resource: intent.resource.clone(),
             decision: decision.to_owned(),
             rule_id: rule_id.map(str::to_owned),
+            schema_version: Some("0.1.0".to_owned()),
+            reason: reason.map(sanitize_policy_reason),
+            raw_context_hash: Some(intent.raw_context_hash.clone()),
             shadow_telemetry: self.policy_evaluator.shadow_mode().then(|| {
                 intent.shadow_telemetry_with_allowlist(None, None, &self.shadow_value_allowlist)
             }),
