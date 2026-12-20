@@ -70,7 +70,7 @@ pub struct PolicySpec {
     pub inline_rego: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DefaultAction {
     Deny,
@@ -134,8 +134,22 @@ pub fn compile_yaml(yaml: &str) -> Result<String, CompilerError> {
 
     validate_policy(&policy)?;
 
-    let mut body =
-        String::from("package deadbolt.authz\n\nimport rego.v1\n\ndefault allow := false\n");
+    let api_version = match policy.api_version {
+        ApiVersion::DeadboltV1Alpha1 => "deadbolt.io/v1alpha1",
+    };
+    let kind = match policy.kind {
+        AgentPolicyKind::AgentPolicy => "AgentPolicy",
+    };
+    let default_action = match &policy.spec.default_action {
+        DefaultAction::Deny => "deny",
+    };
+    let mut body = format!(
+        "# policy_api_version: {}\n# policy_kind: {}\n# policy_name: {}\n# policy_version: {}\n# policy_default_action: {default_action}\npackage deadbolt.authz\n\nimport rego.v1\n\ndefault allow := false\n",
+        literal(api_version)?,
+        literal(kind)?,
+        literal(&policy.metadata.name)?,
+        literal(&policy.metadata.version)?,
+    );
     for (index, tool) in policy.spec.tools.iter().enumerate() {
         append_tool_rule(&mut body, index, tool)?;
     }
@@ -195,6 +209,16 @@ fn validate_policy(policy: &AgentPolicy) -> Result<(), CompilerError> {
         return Err(CompilerError::InvalidPolicy(format!(
             "unsupported schemaVersion {version:?}; expected \"0.1.0\""
         )));
+    }
+    if policy.metadata.name.trim().is_empty() {
+        return Err(CompilerError::InvalidPolicy(
+            "metadata.name must not be empty".to_owned(),
+        ));
+    }
+    if policy.metadata.version.trim().is_empty() {
+        return Err(CompilerError::InvalidPolicy(
+            "metadata.version must not be empty".to_owned(),
+        ));
     }
     for (tool_index, tool) in policy.spec.tools.iter().enumerate() {
         if tool.name.trim().is_empty() {
@@ -369,6 +393,7 @@ fn literal<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, CompilerEr
 #[cfg(test)]
 mod tests {
     use super::{CompilerError, compile_yaml};
+    use sha2::{Digest, Sha256};
 
     const VALID_POLICY: &str = r#"
 apiVersion: deadbolt.io/v1alpha1
@@ -392,10 +417,59 @@ spec:
 
         assert!(rego.starts_with("# yaml_sha256: "));
         assert!(rego.contains("# rego_bundle_sha256: "));
+        assert!(rego.contains("# policy_api_version: \"deadbolt.io/v1alpha1\""));
+        assert!(rego.contains("# policy_kind: \"AgentPolicy\""));
+        assert!(rego.contains("# policy_name: \"example\""));
+        assert!(rego.contains("# policy_version: \"1\""));
+        assert!(rego.contains("# policy_default_action: deny"));
         assert!(rego.contains("package deadbolt.authz"));
         assert!(rego.contains("import rego.v1"));
         assert!(rego.contains("default allow := false"));
         assert!(rego.contains("input.action == \"read\""));
+        let bundle_hash = rego
+            .lines()
+            .nth(1)
+            .and_then(|line| line.strip_prefix("# rego_bundle_sha256: "))
+            .ok_or("missing Rego bundle hash")?;
+        let body = rego
+            .splitn(3, '\n')
+            .nth(2)
+            .ok_or("missing generated Rego body")?;
+        assert_eq!(bundle_hash, hex::encode(Sha256::digest(body.as_bytes())));
+        Ok(())
+    }
+
+    #[test]
+    fn identity_is_hashed_and_required_metadata_is_validated()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rego = compile_yaml(VALID_POLICY)?;
+        let different_identity =
+            compile_yaml(&VALID_POLICY.replace("name: example", "name: other"))?;
+        assert_ne!(rego, different_identity);
+        assert_ne!(
+            rego.lines().nth(1),
+            different_identity.lines().nth(1),
+            "the generated bundle hash must cover policy identity"
+        );
+
+        for invalid in [
+            VALID_POLICY.replace("name: example", "name: '   '"),
+            VALID_POLICY.replace("version: \"1\"", "version: ''"),
+        ] {
+            assert!(matches!(
+                compile_yaml(&invalid),
+                Err(CompilerError::InvalidPolicy(_))
+            ));
+        }
+        for invalid in [
+            VALID_POLICY.replace("deadbolt.io/v1alpha1", "deadbolt.io/v2"),
+            VALID_POLICY.replace("kind: AgentPolicy", "kind: Other"),
+        ] {
+            assert!(matches!(
+                compile_yaml(&invalid),
+                Err(CompilerError::Yaml(_))
+            ));
+        }
         Ok(())
     }
 

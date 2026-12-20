@@ -4,6 +4,10 @@ use serde_json::Value;
 
 use crate::DeadboltError;
 
+/// Read-only HTTP request context supplied to context-aware mutators.
+///
+/// The default mutator hook delegates to `mutate_http_request` and ignores
+/// this context; implementations must override that hook to consume it.
 pub struct HttpMutationContext<'a> {
     pub method: &'a Method,
     pub target_url: &'a str,
@@ -40,6 +44,10 @@ pub trait RequestMutator: Send + Sync {
         Ok(false)
     }
 
+    /// Mutate an authorized request with its method, final URL, and body.
+    ///
+    /// The compatibility default intentionally delegates to
+    /// `mutate_http_request` without using `context`.
     async fn mutate_http_request_with_context(
         &self,
         headers: &mut HeaderMap,

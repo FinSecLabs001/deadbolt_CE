@@ -465,6 +465,9 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 name = "deadbolt"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
  "clap",
  "deadbolt-compiler",
  "deadbolt-core",
@@ -475,10 +478,14 @@ dependencies = [
  "hex",
  "rand_core 0.6.4",
  "reqwest",
+ "secrecy",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -530,6 +537,7 @@ dependencies = [
  "chrono",
  "deadbolt-core",
  "ed25519-dalek",
+ "futures-util",
  "hex",
  "hyper",
  "reqwest",

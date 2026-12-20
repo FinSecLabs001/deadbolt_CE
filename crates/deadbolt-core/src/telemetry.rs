@@ -33,8 +33,10 @@ fn collect_shapes(value: &Value, path: &str, allowlist: &[String], paths: &mut M
             if allowlist.iter().any(|allowed| allowed == path) {
                 shape.insert("value".to_owned(), value.clone());
             }
-            if let Some(statements) = sql_metadata(text) {
-                shape.insert("sql_statements".to_owned(), statements);
+            if let Some(metadata) = sql_metadata(text)
+                && let Some(metadata) = metadata.as_object()
+            {
+                shape.extend(metadata.clone());
             }
         }
         Value::Bool(_) if allowlist.iter().any(|allowed| allowed == path) => {
@@ -87,13 +89,57 @@ fn sensitive_key(key: &str) -> bool {
 }
 
 fn sql_metadata(text: &str) -> Option<Value> {
-    let statements = Parser::parse_sql(&GenericDialect {}, text).ok()?;
-    if statements.is_empty() {
+    if !looks_like_sql(text) {
         return None;
     }
-    Some(Value::Array(
-        statements.iter().map(statement_metadata).collect(),
-    ))
+    let statements = match Parser::parse_sql(&GenericDialect {}, text) {
+        Ok(statements) if !statements.is_empty() => statements,
+        _ => {
+            return Some(json!({
+                "sql_extraction_status": "parse_failed",
+                "sql_statements": [],
+            }));
+        }
+    };
+    let statement_metadata: Vec<_> = statements.iter().map(statement_metadata).collect();
+    let extraction_status = if statement_metadata
+        .iter()
+        .any(|statement| statement["table_extraction_status"] == "incomplete")
+    {
+        "incomplete"
+    } else {
+        "complete"
+    };
+    Some(json!({
+        "sql_extraction_status": extraction_status,
+        "sql_statements": statement_metadata,
+    }))
+}
+
+fn looks_like_sql(text: &str) -> bool {
+    let Some(first) = text
+        .split_whitespace()
+        .next()
+        .map(|word| word.trim_matches(|character: char| !character.is_ascii_alphabetic()))
+    else {
+        return false;
+    };
+    matches!(
+        first.to_ascii_lowercase().as_str(),
+        "select"
+            | "with"
+            | "insert"
+            | "update"
+            | "delete"
+            | "create"
+            | "drop"
+            | "truncate"
+            | "alter"
+            | "merge"
+            | "explain"
+            | "grant"
+            | "revoke"
+    )
 }
 
 fn statement_metadata(statement: &Statement) -> Value {
@@ -138,14 +184,22 @@ fn statement_metadata(statement: &Statement) -> Value {
         _ => ("other", false, None, false),
     };
     let mut visitor = TableVisitor::default();
-    let _ = statement.visit(&mut visitor);
+    let table_extraction_status = extraction_status(statement.visit(&mut visitor));
     json!({
         "statement_type": statement_type,
         "tables_accessed": visitor.tables,
+        "table_extraction_status": table_extraction_status,
         "has_limit": has_limit,
         "limit_value": limit,
         "has_where_clause": has_where,
     })
+}
+
+fn extraction_status(result: ControlFlow<&'static str>) -> &'static str {
+    match result {
+        ControlFlow::Continue(()) => "complete",
+        ControlFlow::Break(_) => "incomplete",
+    }
 }
 
 #[derive(Default)]
@@ -155,7 +209,7 @@ struct TableVisitor {
 }
 
 impl Visitor for TableVisitor {
-    type Break = ();
+    type Break = &'static str;
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
         let aliases = query.with.as_ref().map_or_else(Vec::new, |with| {
@@ -174,6 +228,9 @@ impl Visitor for TableVisitor {
     }
 
     fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
+        if relation.0.is_empty() || relation.0.iter().any(|ident| ident.value.is_empty()) {
+            return ControlFlow::Break("invalid_relation");
+        }
         let is_cte = match relation.0.as_slice() {
             [name] => self.cte_scopes.iter().flatten().any(|alias| {
                 if name.quote_style.is_none() && alias.quote_style.is_none() {
@@ -234,8 +291,13 @@ fn numeric_literal(expr: &Expr) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use sqlparser::{
+        ast::{Ident, ObjectName, Visit, Visitor},
+        dialect::GenericDialect,
+        parser::Parser,
+    };
 
-    use super::argument_shapes;
+    use super::{TableVisitor, argument_shapes, extraction_status};
 
     #[test]
     fn records_only_shapes_bounds_and_explicit_literals() {
@@ -296,14 +358,15 @@ mod tests {
             shapes["/query"]["sql_statements"],
             json!([{
                 "statement_type":"select", "tables_accessed":["audit.events","users"],
+                "table_extraction_status":"complete",
                 "has_limit":true, "limit_value":25, "has_where_clause":true
             }])
         );
         assert_eq!(
             shapes["/batch"]["sql_statements"],
             json!([
-                {"statement_type":"update","tables_accessed":["accounts"],"has_limit":false,"limit_value":null,"has_where_clause":true},
-                {"statement_type":"delete","tables_accessed":["sessions"],"has_limit":false,"limit_value":null,"has_where_clause":false}
+                {"statement_type":"update","tables_accessed":["accounts"],"table_extraction_status":"complete","has_limit":false,"limit_value":null,"has_where_clause":true},
+                {"statement_type":"delete","tables_accessed":["sessions"],"table_extraction_status":"complete","has_limit":false,"limit_value":null,"has_where_clause":false}
             ])
         );
         assert_eq!(
@@ -314,11 +377,31 @@ mod tests {
             shapes["/parameterized"]["sql_statements"][0]["limit_value"],
             json!(null)
         );
-        assert!(shapes["/invalid"].get("sql_statements").is_none());
+        assert_eq!(shapes["/invalid"]["sql_extraction_status"], "parse_failed");
+        assert_eq!(shapes["/invalid"]["sql_statements"], json!([]));
+        assert_eq!(shapes["/query"]["sql_extraction_status"], "complete");
         assert_eq!(
             shapes["/cte"]["sql_statements"][0]["tables_accessed"],
             json!(["actual"])
         );
         assert!(!shapes.to_string().contains("private"));
+    }
+
+    #[test]
+    fn reports_incomplete_table_visits() -> Result<(), Box<dyn std::error::Error>> {
+        let statement = Parser::parse_sql(&GenericDialect {}, "SELECT * FROM \"\"")?
+            .into_iter()
+            .next()
+            .ok_or("missing parsed statement")?;
+        let mut visitor = TableVisitor::default();
+        let result = statement.visit(&mut visitor);
+        assert_eq!(extraction_status(result), "incomplete");
+
+        let mut visitor = TableVisitor::default();
+        assert!(matches!(
+            visitor.pre_visit_relation(&ObjectName(Vec::<Ident>::new())),
+            std::ops::ControlFlow::Break("invalid_relation")
+        ));
+        Ok(())
     }
 }

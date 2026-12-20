@@ -245,8 +245,10 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, NOTICE_TEXT, PolicyCommands, print_license};
+    use super::{Cli, NOTICE_TEXT, PolicyCommands, enforcement_mode, print_license};
+    use crate::config::ConfigEnforcementMode;
     use clap::Parser;
+    use deadbolt_core::EnforcementMode;
     use std::process::ExitCode;
 
     #[test]
@@ -294,6 +296,14 @@ mod tests {
                 command: Some(super::Commands::VerifyAudit { file: Some(_), .. }),
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn default_config_enforcement_maps_to_enforce() {
+        assert!(matches!(
+            enforcement_mode(ConfigEnforcementMode::default()),
+            EnforcementMode::Enforce
         ));
     }
 }

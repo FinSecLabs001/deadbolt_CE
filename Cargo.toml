@@ -20,6 +20,7 @@ clap = { version = "4", features = ["derive"] }
 chrono = { version = "0.4", features = ["serde"] }
 ed25519-dalek = "3"
 figment = { version = "0.10", features = ["env", "toml"] }
+futures-util = "0.3"
 hex = "0.4"
 hyper = "1"
 http = "1"

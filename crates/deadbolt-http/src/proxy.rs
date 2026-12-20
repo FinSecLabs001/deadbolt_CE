@@ -18,6 +18,7 @@ use deadbolt_core::{
     NodeSigner, NoopRequestMutator, PolicyDecision, PolicyEvaluator, QuotaManager, RequestMutator,
     SecretBroker, SessionHandoffToken, sanitize_policy_reason,
 };
+use futures_util::StreamExt;
 use hyper::header::{
     CONNECTION, CONTENT_LENGTH, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER,
     TRANSFER_ENCODING, UPGRADE,
@@ -341,17 +342,6 @@ async fn proxy_request(
     }
     let (mut parts, body) = request.into_parts();
     let request_id = Uuid::new_v4();
-    if let Err(error) = state
-        .request_mutator
-        .sanitize_http_request(&mut parts.headers)
-        .await
-    {
-        tracing::error!(%error, %request_id, "HTTP request sanitization failed");
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            json!({"error": "request_sanitization_failed"}),
-        ));
-    }
     let body = match to_bytes(body, state.config.max_body_bytes).await {
         Ok(body) => body,
         Err(_) => {
@@ -369,6 +359,7 @@ async fn proxy_request(
     let intent = CanonicalIntent {
         request_id,
         timestamp: Utc::now(),
+        // Transport identity only; it is not an authenticated user identity.
         actor: "http-client".to_owned(),
         protocol: "http".to_owned(),
         tool_name: None,
@@ -377,6 +368,34 @@ async fn proxy_request(
         parameters,
         raw_context_hash: body_hash,
     };
+
+    let malformed_headers = validate_content_length(&parts.headers, body.len())
+        .err()
+        .or_else(|| validate_connection_tokens(&parts.headers).err());
+    if let Some(category) = malformed_headers {
+        record_audit_failure(
+            state,
+            &intent,
+            category,
+            &method,
+            &uri,
+            session.as_deref_mut(),
+        )
+        .await?;
+        return Err((StatusCode::BAD_REQUEST, json!({"error": category})));
+    }
+
+    if let Err(error) = state
+        .request_mutator
+        .sanitize_http_request(&mut parts.headers)
+        .await
+    {
+        tracing::error!(%error, %request_id, "HTTP request sanitization failed");
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            json!({"error": "request_sanitization_failed"}),
+        ));
+    }
 
     let canonical_intent = match intent.clone().canonicalize(None) {
         Ok(intent) => intent,
@@ -456,30 +475,67 @@ async fn proxy_request(
         }
     }
 
-    let use_mutator_credentials = state
+    let use_mutator_credentials = match state
         .request_mutator
         .provides_http_credentials(&decision_meta)
-        .map_err(|error| {
+    {
+        Ok(provides_credentials) => provides_credentials,
+        Err(error) => {
             tracing::error!(%error, %request_id, "HTTP credential selection failed");
-            (
+            record_audit_failure(
+                state,
+                &canonical_intent,
+                "credential_selection_failed",
+                &method,
+                &uri,
+                session.as_deref_mut(),
+            )
+            .await?;
+            return Err((
                 StatusCode::BAD_GATEWAY,
                 json!({"error": "upstream_credential_unavailable"}),
-            )
-        })?;
+            ));
+        }
+    };
     let target_url = upstream_target(&state.config.upstream_url, &uri);
-    let client = checked_client(&target_url, &state.config.allowed_private_hosts)
-        .await
-        .map_err(|error| {
+    let client = match checked_client(&target_url, &state.config.allowed_private_hosts).await {
+        Ok(client) => client,
+        Err(error) => {
             tracing::warn!(%error, %request_id, "upstream address rejected");
-            (
+            record_audit_failure(
+                state,
+                &canonical_intent,
+                "upstream_address_rejected",
+                &method,
+                &uri,
+                session.as_deref_mut(),
+            )
+            .await?;
+            return Err((
                 StatusCode::BAD_GATEWAY,
                 json!({"error": "upstream_address_rejected"}),
-            )
-        })?;
+            ));
+        }
+    };
     let mut outbound_headers = parts.headers;
     outbound_headers.remove("x-deadbolt-session-id");
     outbound_headers.remove("x-deadbolt-agent-id");
     outbound_headers.remove("x-deadbolt-session-token");
+    if validate_connection_tokens(&outbound_headers).is_err() {
+        record_audit_failure(
+            state,
+            &canonical_intent,
+            "invalid_connection_header",
+            &method,
+            &uri,
+            session.as_deref_mut(),
+        )
+        .await?;
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid_connection_header"}),
+        ));
+    }
     strip_hop_by_hop_headers(&mut outbound_headers);
     if !use_mutator_credentials {
         let secret = match state
@@ -489,11 +545,10 @@ async fn proxy_request(
         {
             Ok(secret) => secret,
             Err(_) => {
-                record_audit(
+                record_audit_failure(
                     state,
                     &canonical_intent,
                     "secret_resolution_failed",
-                    None,
                     &method,
                     &uri,
                     session.as_deref_mut(),
@@ -505,17 +560,28 @@ async fn proxy_request(
                 ));
             }
         };
-        let secret_header_value = HeaderValue::from_str(&format!(
+        let secret_header_value = match HeaderValue::from_str(&format!(
             "{}{}",
             state.config.upstream_secret_header.value_prefix,
             secret.expose_secret()
-        ))
-        .map_err(|_| {
-            (
-                StatusCode::BAD_GATEWAY,
-                json!({"error": "invalid_upstream_header_value"}),
-            )
-        })?;
+        )) {
+            Ok(value) => value,
+            Err(_) => {
+                record_audit_failure(
+                    state,
+                    &canonical_intent,
+                    "invalid_outbound_secret_header",
+                    &method,
+                    &uri,
+                    session.as_deref_mut(),
+                )
+                .await?;
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    json!({"error": "invalid_upstream_header_value"}),
+                ));
+            }
+        };
 
         outbound_headers.insert(
             state.config.upstream_secret_header.header_name.clone(),
@@ -536,11 +602,10 @@ async fn proxy_request(
         .await
     {
         tracing::error!(%error, %request_id, "HTTP request mutation failed");
-        record_audit(
+        record_audit_failure(
             state,
             &canonical_intent,
             "request_mutation_failed",
-            None,
             &method,
             &uri,
             session.as_deref_mut(),
@@ -569,27 +634,109 @@ async fn proxy_request(
         outbound_headers.insert("x-deadbolt-agent-id", agent_id);
     }
 
-    let upstream_response = client
-        .request(method, target_url)
+    let upstream_response = match client
+        .request(method.clone(), target_url)
         .headers(outbound_headers)
         .body(body)
         .send()
         .await
-        .map_err(|_| {
-            (
+    {
+        Ok(response) => response,
+        Err(_) => {
+            record_audit_failure(
+                state,
+                &canonical_intent,
+                "upstream_transport_failed",
+                &method,
+                &uri,
+                session,
+            )
+            .await?;
+            return Err((
                 StatusCode::BAD_GATEWAY,
                 json!({"error": "upstream_request_failed"}),
-            )
-        })?;
+            ));
+        }
+    };
 
     let status = upstream_response.status();
     let mut headers = upstream_response.headers().clone();
     strip_hop_by_hop_headers(&mut headers);
-    let body = Body::from_stream(upstream_response.bytes_stream());
+    let mut response_failure_audit = Some(ResponseStreamFailureAudit {
+        audit_sink: Arc::clone(&state.audit_sink),
+        intent: canonical_intent,
+        method: method.as_str().to_owned(),
+        uri_path: uri.path().to_owned(),
+        shadow_mode: state.policy_evaluator.shadow_mode(),
+        shadow_value_allowlist: state.shadow_value_allowlist.clone(),
+    });
+    let response_body = upstream_response.bytes_stream().then(move |chunk| {
+        let failure_audit = if chunk.is_err() {
+            response_failure_audit.take()
+        } else {
+            None
+        };
+        async move {
+            if let Some(failure_audit) = failure_audit {
+                failure_audit.record().await;
+            }
+            chunk
+        }
+    });
+    let body = Body::from_stream(response_body);
     let mut response = Response::new(body);
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     Ok(response)
+}
+
+struct ResponseStreamFailureAudit {
+    audit_sink: Arc<dyn AuditSink>,
+    intent: CanonicalIntent,
+    method: String,
+    uri_path: String,
+    shadow_mode: bool,
+    shadow_value_allowlist: Vec<String>,
+}
+
+impl ResponseStreamFailureAudit {
+    async fn record(self) {
+        let request_id = self.intent.request_id;
+        let shadow_telemetry = self.shadow_mode.then(|| {
+            self.intent.shadow_telemetry_with_allowlist(
+                Some(&self.method),
+                Some(&self.uri_path),
+                &self.shadow_value_allowlist,
+            )
+        });
+        let audit_sink = self.audit_sink;
+        let entry = AuditEntry {
+            timestamp: self.intent.timestamp,
+            request_id,
+            actor: self.intent.actor,
+            protocol: self.intent.protocol,
+            tool_name: self.intent.tool_name,
+            action: self.intent.action,
+            resource: self.intent.resource,
+            decision: "deny".to_owned(),
+            rule_id: Some("upstream_response_failed".to_owned()),
+            schema_version: Some("0.1.0".to_owned()),
+            reason: Some("upstream_response_failed".to_owned()),
+            raw_context_hash: Some(self.intent.raw_context_hash),
+            shadow_telemetry,
+            node_id: None,
+            node_seq_num: None,
+            node_prev_hash: None,
+            agent_id: None,
+            session_id: None,
+            session_seq: None,
+            prev_session_hash: None,
+            pid: None,
+        };
+        if let Err(error) = audit_sink.record(entry).await {
+            tracing::error!(%error, %request_id, "could not audit upstream response failure");
+        }
+    }
 }
 
 fn http_session_key(request: &Request<Body>) -> Result<String, DeadboltError> {
@@ -703,6 +850,47 @@ async fn record_audit_with_reason(
 ) -> Result<(), (StatusCode, Value)> {
     let (rule_id, reason) =
         rule_id_reason.map_or((None, None), |(rule_id, reason)| (Some(rule_id), reason));
+    record_audit_entry(
+        state,
+        intent,
+        decision,
+        rule_id,
+        reason.map(sanitize_policy_reason),
+        AuditRequestContext { method, uri },
+        session,
+    )
+    .await
+}
+
+async fn record_audit_failure(
+    state: &ProxyState,
+    intent: &CanonicalIntent,
+    category: &'static str,
+    method: &Method,
+    uri: &Uri,
+    session: Option<&mut LineageSession>,
+) -> Result<(), (StatusCode, Value)> {
+    record_audit_entry(
+        state,
+        intent,
+        "deny",
+        Some(category),
+        Some(category.to_owned()),
+        AuditRequestContext { method, uri },
+        session,
+    )
+    .await
+}
+
+async fn record_audit_entry(
+    state: &ProxyState,
+    intent: &CanonicalIntent,
+    decision: &str,
+    rule_id: Option<&str>,
+    reason: Option<String>,
+    context: AuditRequestContext<'_>,
+    session: Option<&mut LineageSession>,
+) -> Result<(), (StatusCode, Value)> {
     let entry = AuditEntry {
         timestamp: intent.timestamp,
         request_id: intent.request_id,
@@ -714,12 +902,12 @@ async fn record_audit_with_reason(
         decision: decision.to_owned(),
         rule_id: rule_id.map(str::to_owned),
         schema_version: Some("0.1.0".to_owned()),
-        reason: reason.map(sanitize_policy_reason),
+        reason,
         raw_context_hash: Some(intent.raw_context_hash.clone()),
         shadow_telemetry: state.policy_evaluator.shadow_mode().then(|| {
             intent.shadow_telemetry_with_allowlist(
-                Some(method.as_str()),
-                Some(uri.path()),
+                Some(context.method.as_str()),
+                Some(context.uri.path()),
                 &state.shadow_value_allowlist,
             )
         }),
@@ -749,6 +937,11 @@ async fn record_audit_with_reason(
             json!({"error": "audit_recording_failed"}),
         )
     })
+}
+
+struct AuditRequestContext<'a> {
+    method: &'a Method,
+    uri: &'a Uri,
 }
 
 fn policy_denied(request_id: Uuid, rule_id: &str) -> (StatusCode, Value) {
@@ -840,6 +1033,43 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
     ] {
         headers.remove(header);
     }
+}
+
+fn validate_content_length(
+    headers: &HeaderMap,
+    actual_body_length: usize,
+) -> Result<(), &'static str> {
+    let mut values = headers.get_all(CONTENT_LENGTH).iter();
+    let Some(value) = values.next() else {
+        return Ok(());
+    };
+    if values.next().is_some() {
+        return Err("invalid_content_length");
+    }
+    let declared_length = value
+        .as_bytes()
+        .iter()
+        .all(u8::is_ascii_digit)
+        .then(|| value.to_str().ok()?.parse::<usize>().ok())
+        .flatten()
+        .ok_or("invalid_content_length")?;
+    if declared_length != actual_body_length {
+        return Err("invalid_content_length");
+    }
+    Ok(())
+}
+
+fn validate_connection_tokens(headers: &HeaderMap) -> Result<(), &'static str> {
+    for value in headers.get_all(CONNECTION) {
+        let value = value.to_str().map_err(|_| "invalid_connection_header")?;
+        for token in value.split(',') {
+            let token = token.trim();
+            if token.is_empty() || HeaderName::from_bytes(token.as_bytes()).is_err() {
+                return Err("invalid_connection_header");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_hop_by_hop_header(name: &HeaderName) -> bool {

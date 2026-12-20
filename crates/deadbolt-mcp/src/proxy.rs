@@ -1,5 +1,10 @@
 use std::{
-    collections::HashMap, future::Future, path::PathBuf, pin::Pin, process::Stdio, sync::Arc,
+    collections::HashMap,
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::Stdio,
+    sync::Arc,
 };
 
 use async_trait::async_trait;
@@ -194,12 +199,8 @@ impl McpStdioProxy {
                 "could not obtain current directory: {error}"
             ))
         })?;
-        let child_dir = self
-            .command
-            .as_std()
-            .get_current_dir()
-            .map(|path| current_dir.join(path))
-            .unwrap_or_else(|| current_dir.clone());
+        let child_dir =
+            resolve_child_directory(&current_dir, self.command.as_std().get_current_dir());
         let roots = if self.allowed_roots.is_empty() {
             vec![current_dir]
         } else {
@@ -1021,10 +1022,21 @@ fn response_id(request: &JsonRpcRequest) -> Value {
     }
 }
 
+/// Relative child directories are resolved from the proxy process directory;
+/// an omitted directory leaves the child in that same directory.
+fn resolve_child_directory(current_dir: &Path, configured: Option<&Path>) -> PathBuf {
+    match configured {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => current_dir.join(path),
+        None => current_dir.to_path_buf(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{resource_from_tool_arguments, tool_action};
+    use super::{resolve_child_directory, resource_from_tool_arguments, tool_action};
     use serde_json::json;
+    use std::path::Path;
 
     #[test]
     fn maps_tool_name_and_path_to_policy_inputs() {
@@ -1043,5 +1055,18 @@ mod tests {
     #[test]
     fn rejects_tool_calls_without_a_resource_path() {
         assert!(resource_from_tool_arguments("read_file", &json!({})).is_err());
+    }
+
+    #[test]
+    fn resolves_child_working_directory_against_proxy_current_directory() {
+        let current = Path::new("workspace");
+        assert_eq!(
+            resolve_child_directory(current, None),
+            Path::new("workspace")
+        );
+        assert_eq!(
+            resolve_child_directory(current, Some(Path::new("child"))),
+            Path::new("workspace").join("child")
+        );
     }
 }

@@ -7,6 +7,9 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(windows)]
+use std::process::Command;
+
 use deadbolt_core::{DeadboltError, EnforcementMode, EnvSecretBroker, NodeSigner, QuotaManager};
 use deadbolt_http::{HttpProxyConfig, SecretHeaderMapping};
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -49,6 +52,7 @@ impl From<ConfigEnforcementMode> for EnforcementMode {
 pub struct AppConfig {
     pub policy_path: PathBuf,
     pub audit_log_path: PathBuf,
+    /// Defaults to fail-closed enforcement.
     #[serde(default)]
     pub enforcement_mode: ConfigEnforcementMode,
     #[serde(default)]
@@ -61,6 +65,7 @@ pub struct AppConfig {
     pub allowed_roots: Vec<PathBuf>,
     #[serde(default)]
     pub http_proxy: Option<HttpProxySettings>,
+    /// Unsupported in the standalone Community Edition; setting it is an error.
     #[serde(default)]
     pub control_plane_url: Option<String>,
     #[serde(default)]
@@ -240,6 +245,11 @@ impl AppConfig {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
+        if self.control_plane_url.is_some() {
+            return Err(ConfigError::Invalid(
+                "control_plane_url is unsupported in the standalone Community Edition".to_owned(),
+            ));
+        }
         let broker = EnvSecretBroker::new(self.allowed_env_prefixes.clone())?;
         let _ = broker;
 
@@ -261,10 +271,6 @@ impl AppConfig {
                     "mcp_secret_names contains {secret_name:?}, which does not match allowed_env_prefixes"
                 )));
             }
-        }
-
-        if let Some(control_plane_url) = &self.control_plane_url {
-            validate_http_url(control_plane_url, "control_plane_url")?;
         }
 
         if let Some(settings) = &self.http_proxy {
@@ -320,6 +326,10 @@ fn load_or_create(
                     )));
                 }
             }
+            #[cfg(windows)]
+            if private {
+                restrict_private_file_permissions(path)?;
+            }
             let value = fs::read_to_string(path).map_err(|error| {
                 ConfigError::Invalid(format!("could not read {}: {error}", path.display()))
             })?;
@@ -339,11 +349,21 @@ fn load_or_create(
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            #[cfg(not(unix))]
-            let _ = private;
             let mut file = options.open(path).map_err(|error| {
                 ConfigError::Invalid(format!("could not create {}: {error}", path.display()))
             })?;
+            #[cfg(windows)]
+            if private && let Err(error) = restrict_private_file_permissions(path) {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(error);
+            }
+            #[cfg(all(not(unix), not(windows)))]
+            if private {
+                return Err(ConfigError::Invalid(
+                    "private signing-key permissions are unsupported on this platform".to_owned(),
+                ));
+            }
             let value = generate();
             file.write_all(value.as_bytes())
                 .and_then(|_| file.sync_all())
@@ -357,6 +377,76 @@ fn load_or_create(
             path.display()
         ))),
     }
+}
+
+#[cfg(windows)]
+fn restrict_private_file_permissions(path: &Path) -> Result<(), ConfigError> {
+    let output = Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .map_err(|error| {
+            ConfigError::Invalid(format!(
+                "could not determine the current Windows user SID for {}: {error}",
+                path.display()
+            ))
+        })?;
+    if !output.status.success() {
+        return Err(ConfigError::Invalid(format!(
+            "could not determine the current Windows user SID for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let output = String::from_utf8_lossy(&output.stdout);
+    let sid = output
+        .lines()
+        .next()
+        .and_then(|line| line.split(',').nth(1))
+        .map(|value| value.trim().trim_matches('"'))
+        .filter(|value| value.starts_with("S-"))
+        .ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "could not parse the current Windows user SID for {}",
+                path.display()
+            ))
+        })?;
+    let grant = format!("*{sid}:(F)");
+    let reset = Command::new("icacls")
+        .arg(path)
+        .arg("/reset")
+        .output()
+        .map_err(|error| {
+            ConfigError::Invalid(format!(
+                "could not reset the Windows ACL for {}: {error}",
+                path.display()
+            ))
+        })?;
+    if !reset.status.success() {
+        return Err(ConfigError::Invalid(format!(
+            "could not reset the Windows ACL for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&reset.stderr).trim()
+        )));
+    }
+    let result = Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg(grant)
+        .output()
+        .map_err(|error| {
+            ConfigError::Invalid(format!(
+                "could not apply a restrictive Windows ACL to {}: {error}",
+                path.display()
+            ))
+        })?;
+    if !result.status.success() {
+        return Err(ConfigError::Invalid(format!(
+            "could not apply a restrictive Windows ACL to {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&result.stderr).trim()
+        )));
+    }
+    Ok(())
 }
 
 fn valid_json_pointer(path: &str) -> bool {
@@ -456,24 +546,9 @@ fn resolve_audit_path(base_dir: &Path, configured_path: &Path) -> Result<PathBuf
     Ok(canonical_path)
 }
 
-fn validate_http_url(url: &str, field: &str) -> Result<(), ConfigError> {
-    let parsed = Url::parse(url)
-        .map_err(|error| ConfigError::Invalid(format!("{field} is not a valid URL: {error}")))?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || parsed.host_str().is_none()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return Err(ConfigError::Invalid(format!(
-            "{field} must be an HTTP(S) URL with a host and without embedded credentials"
-        )));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{AppConfig, valid_json_pointer};
+    use super::{AppConfig, ConfigEnforcementMode, valid_json_pointer};
     use deadbolt_core::{QuotaManager, QuotaMode};
     use figment::{
         Figment,
@@ -542,6 +617,72 @@ mod tests {
             )))
             .extract()?;
         assert!(invalid.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_defaults_to_enforce_and_rejects_control_plane_url()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = "policy_path = 'policy.rego'\naudit_log_path = 'audit.jsonl'\nallowed_env_prefixes = ['SAFE_']\n";
+        let config: AppConfig = Figment::new().merge(Toml::string(base)).extract()?;
+        assert!(matches!(
+            config.enforcement_mode,
+            ConfigEnforcementMode::Enforce
+        ));
+        assert!(config.validate().is_ok());
+
+        let configured: AppConfig = Figment::new()
+            .merge(Toml::string(&format!(
+                "{base}control_plane_url = 'https://control.example'\n"
+            )))
+            .extract()?;
+        assert!(matches!(
+            configured.validate(),
+            Err(super::ConfigError::Invalid(message))
+                if message.contains("unsupported in the standalone Community Edition")
+        ));
+
+        let directory = tempfile::tempdir()?;
+        std::fs::write(
+            directory.path().join("policy.rego"),
+            "package deadbolt.authz\n",
+        )?;
+        let config_path = directory.path().join("deadbolt.toml");
+        std::fs::write(
+            &config_path,
+            "policy_path = 'policy.rego'\naudit_log_path = 'audit.jsonl'\nallowed_env_prefixes = ['SAFE_']\n",
+        )?;
+        assert!(AppConfig::load(&config_path).is_ok());
+        std::fs::write(
+            &config_path,
+            "policy_path = 'policy.rego'\naudit_log_path = 'audit.jsonl'\nallowed_env_prefixes = ['SAFE_']\ncontrol_plane_url = 'https://control.example'\n",
+        )?;
+        assert!(matches!(
+            AppConfig::load(&config_path),
+            Err(super::ConfigError::Invalid(message))
+                if message.contains("unsupported in the standalone Community Edition")
+        ));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn generated_signing_key_has_non_inherited_restrictive_acl()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::load_or_create;
+        use std::process::Command;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("node_signing.key");
+        load_or_create(&path, || "test-key-material".to_owned(), true)?;
+        let result = Command::new("icacls").arg(&path).output()?;
+        assert!(result.status.success());
+        let acl = String::from_utf8(result.stdout)?;
+        assert!(acl.contains("(F)"));
+        assert!(!acl.contains("(I)"));
+        assert!(!acl.contains("Everyone"));
+        assert!(!acl.contains("Authenticated Users"));
+        assert!(!acl.contains("BUILTIN\\Users"));
         Ok(())
     }
 }
