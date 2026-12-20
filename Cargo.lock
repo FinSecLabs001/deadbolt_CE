@@ -516,6 +516,7 @@ dependencies = [
  "hex",
  "http",
  "jsonschema 0.33.0",
+ "rand_core 0.6.4",
  "regorus",
  "secrecy",
  "serde",
@@ -568,6 +569,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "toml",
  "uuid",
  "zeroize",
 ]

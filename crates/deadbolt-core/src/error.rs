@@ -24,6 +24,8 @@ pub enum DeadboltError {
     InvalidSessionToken(String),
     #[error("handoff replay detected: {0}")]
     HandoffReplayDetected(String),
+    #[error("risk-signal verification failed: {0}")]
+    RiskSignalVerification(String),
     #[error("audit chain integrity failure: {0}")]
     AuditChainIntegrity(String),
     #[error("MCP protocol error: {0}")]

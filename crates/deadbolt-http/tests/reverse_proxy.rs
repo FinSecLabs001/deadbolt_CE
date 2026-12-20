@@ -19,13 +19,14 @@ use axum::{
 use deadbolt_core::{
     AuditSink, CanonicalIntent, DeadboltError, EnforcementMode, HttpMutationContext,
     JsonlHashChainSink, NodeSigner, NoopRequestMutator, PolicyDecision, PolicyEvaluator,
-    QuotaManager, QuotaMode, RegoEvaluator, RequestMutator, SecretBroker, SessionHandoffToken,
-    verify_audit_log, verify_audit_logs,
+    QuotaManager, QuotaMode, RegoEvaluator, RequestMutator, RiskSignalEnvelope, RiskSignalVerifier,
+    SecretBroker, SessionHandoffToken, verify_audit_log, verify_audit_logs,
 };
 use deadbolt_http::{HttpProxyConfig, HttpReverseProxy, SecretHeaderMapping};
 use ed25519_dalek::SigningKey;
 use reqwest::Url;
 use secrecy::SecretString;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -222,6 +223,167 @@ async fn mock_upstream(
     } else {
         (StatusCode::UNAUTHORIZED, "missing or invalid token").into_response()
     }
+}
+
+fn signed_http_risk_header(
+    key: &SigningKey,
+    nonce: Uuid,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    request_digest: &str,
+    allow: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut envelope = RiskSignalEnvelope {
+        key_id: "gateway".to_owned(),
+        request_digest: request_digest.to_owned(),
+        expires_at,
+        nonce,
+        signals: [("allow".to_owned(), json!(allow))].into(),
+        signature: String::new(),
+    };
+    envelope.sign(key)?;
+    Ok(serde_json::to_string(&envelope)?)
+}
+
+async fn send_risk_http_request(
+    router: Router,
+    risk_header: Option<&str>,
+) -> Result<StatusCode, Box<dyn std::error::Error>> {
+    let mut request = Request::builder().method("GET").uri("/resource");
+    if let Some(header) = risk_header {
+        request = request.header("x-deadbolt-risk-signals", header);
+    }
+    let response = router.oneshot(request.body(Body::empty())?).await?;
+    Ok(response.status())
+}
+
+#[tokio::test]
+async fn verifies_http_risk_signals_and_audits_unsigned_expired_tampered_and_replayed()
+-> Result<(), Box<dyn std::error::Error>> {
+    use chrono::{Duration, Utc};
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let upstream_address = upstream_listener.local_addr()?;
+    let expected_authorization = HeaderValue::from_static("Bearer risk-test-token");
+    let upstream_requests = Arc::new(AtomicUsize::new(0));
+    let upstream_router = Router::new()
+        .fallback(any(mock_upstream))
+        .with_state(UpstreamState {
+            requests: upstream_requests.clone(),
+            expected_authorization,
+        });
+    let (upstream_shutdown, upstream_shutdown_signal) = oneshot::channel::<()>();
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(upstream_listener, upstream_router)
+            .with_graceful_shutdown(async {
+                let _ = upstream_shutdown_signal.await;
+            })
+            .await
+    });
+
+    let directory = tempfile::tempdir()?;
+    let audit_path = directory.path().join("risk-audit.jsonl");
+    let audit: Arc<dyn AuditSink> = Arc::new(JsonlHashChainSink::open(&audit_path).await?);
+    let key = SigningKey::from_bytes(&[78; 32]);
+    let verifier = Arc::new(RiskSignalVerifier::new(
+        [("gateway".to_owned(), key.verifying_key())].into(),
+        None,
+    )?);
+    let policy = Arc::new(RegoEvaluator::new(
+        "package deadbolt.authz\nimport rego.v1\nallow if input.risk_signals.allow == true\nallow_with_credentials := {}\n",
+        EnforcementMode::Enforce,
+    ));
+    let config = HttpProxyConfig {
+        upstream_url: Url::parse(&format!("http://{upstream_address}"))?,
+        bind_address: "127.0.0.1:0".parse()?,
+        max_body_bytes: 4096,
+        allowed_private_hosts: vec!["127.0.0.1".to_owned()],
+        upstream_secret_header: SecretHeaderMapping::new("risk-token", "authorization", "Bearer ")?,
+    };
+    let proxy = HttpReverseProxy::new(
+        config,
+        policy,
+        audit,
+        Arc::new(TestSecretBroker {
+            expected_name: "risk-token".to_owned(),
+            token: "risk-test-token".to_owned(),
+        }),
+    )?
+    .with_risk_signal_verifier(verifier, true);
+    let router = proxy.router();
+    let request_digest = http_raw_hash("GET", "/resource", b"");
+    let nonce = Uuid::new_v4();
+    let valid_header = signed_http_risk_header(
+        &key,
+        nonce,
+        Utc::now() + Duration::seconds(30),
+        &request_digest,
+        true,
+    )?;
+    assert_eq!(
+        send_risk_http_request(router.clone(), Some(&valid_header)).await?,
+        StatusCode::OK
+    );
+    assert_eq!(upstream_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        send_risk_http_request(router.clone(), Some(&valid_header)).await?,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send_risk_http_request(router.clone(), None).await?,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send_risk_http_request(router.clone(), Some("{}")).await?,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let expired_header = signed_http_risk_header(
+        &key,
+        Uuid::new_v4(),
+        Utc::now() - Duration::seconds(120),
+        &request_digest,
+        true,
+    )?;
+    assert_eq!(
+        send_risk_http_request(router.clone(), Some(&expired_header)).await?,
+        StatusCode::UNAUTHORIZED
+    );
+    let mut tampered: Value = serde_json::from_str(&signed_http_risk_header(
+        &key,
+        Uuid::new_v4(),
+        Utc::now() + Duration::seconds(30),
+        &request_digest,
+        true,
+    )?)?;
+    tampered["signals"]["allow"] = json!(false);
+    assert_eq!(
+        send_risk_http_request(router.clone(), Some(&tampered.to_string())).await?,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(upstream_requests.load(Ordering::SeqCst), 1);
+    drop(router);
+    drop(proxy);
+    verify_audit_logs(std::slice::from_ref(&audit_path)).await?;
+    let entries: Vec<Value> = tokio::fs::read_to_string(&audit_path)
+        .await?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(entries.len(), 6);
+    assert_eq!(entries[0]["decision"], "allow");
+    assert_eq!(entries[0]["rule_id"], "deadbolt.authz.allow");
+    assert_eq!(entries[0]["risk_signal_status"], "verified");
+    assert_eq!(entries[0]["risk_signal_key_id"], "gateway");
+    assert_eq!(entries[0]["raw_context_hash"], request_digest);
+    for rejected in &entries[1..] {
+        assert_eq!(rejected["decision"], "deny");
+        assert_eq!(rejected["rule_id"], "risk_signal_verification");
+        assert_eq!(rejected["risk_signal_status"], "rejected");
+        assert_eq!(rejected["raw_context_hash"], request_digest);
+    }
+    let _ = upstream_shutdown.send(());
+    upstream_task.await??;
+    Ok(())
 }
 
 #[tokio::test]

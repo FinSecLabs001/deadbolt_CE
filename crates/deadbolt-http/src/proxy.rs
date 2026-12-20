@@ -16,7 +16,8 @@ use chrono::Utc;
 use deadbolt_core::{
     AuditEntry, AuditSink, CanonicalIntent, DeadboltError, HttpMutationContext, LineageSession,
     NodeSigner, NoopRequestMutator, PolicyDecision, PolicyEvaluator, QuotaManager, RequestMutator,
-    SecretBroker, SessionHandoffToken, sanitize_policy_reason,
+    RiskSignalEnvelope, RiskSignalVerifier, SecretBroker, SessionHandoffToken,
+    sanitize_policy_reason,
 };
 use futures_util::StreamExt;
 use hyper::header::{
@@ -123,6 +124,8 @@ pub struct HttpReverseProxy {
     shadow_value_allowlist: Vec<String>,
     quota: Option<Arc<QuotaManager>>,
     node_signer: Option<Arc<NodeSigner>>,
+    risk_signal_verifier: Option<Arc<RiskSignalVerifier>>,
+    risk_signals_required: bool,
 }
 
 #[derive(Clone)]
@@ -135,6 +138,8 @@ struct ProxyState {
     shadow_value_allowlist: Vec<String>,
     quota: Option<Arc<QuotaManager>>,
     node_signer: Option<Arc<NodeSigner>>,
+    risk_signal_verifier: Option<Arc<RiskSignalVerifier>>,
+    risk_signals_required: bool,
 }
 
 impl HttpReverseProxy {
@@ -154,6 +159,8 @@ impl HttpReverseProxy {
             shadow_value_allowlist: Vec::new(),
             quota: None,
             node_signer: None,
+            risk_signal_verifier: None,
+            risk_signals_required: false,
         })
     }
 
@@ -177,6 +184,16 @@ impl HttpReverseProxy {
         self
     }
 
+    pub fn with_risk_signal_verifier(
+        mut self,
+        verifier: Arc<RiskSignalVerifier>,
+        required: bool,
+    ) -> Self {
+        self.risk_signal_verifier = Some(verifier);
+        self.risk_signals_required = required;
+        self
+    }
+
     pub fn router(&self) -> Router {
         let state = Arc::new(ProxyState {
             config: self.config.clone(),
@@ -187,6 +204,8 @@ impl HttpReverseProxy {
             shadow_value_allowlist: self.shadow_value_allowlist.clone(),
             quota: self.quota.clone(),
             node_signer: self.node_signer.clone(),
+            risk_signal_verifier: self.risk_signal_verifier.clone(),
+            risk_signals_required: self.risk_signals_required,
         });
         Router::new().fallback(any(proxy_handler)).with_state(state)
     }
@@ -367,7 +386,69 @@ async fn proxy_request(
         resource: uri.path().to_owned(),
         parameters,
         raw_context_hash: body_hash,
+        risk_signals: None,
+        risk_signal_status: None,
+        risk_signal_key_id: None,
+        risk_signal_digest: None,
+        child_target_path: None,
+        child_target_sha256: None,
+        child_lockfile_path: None,
+        child_lockfile_sha256: None,
+        child_resolution_status: None,
+        child_executable: None,
+        child_arg_count: None,
     };
+    let mut intent = intent;
+    let risk_envelope = match parts.headers.get("x-deadbolt-risk-signals") {
+        Some(header) => serde_json::from_slice::<RiskSignalEnvelope>(header.as_bytes())
+            .map(Some)
+            .unwrap_or(None),
+        None => None,
+    };
+    let risk_result = match risk_envelope {
+        Some(envelope) => state
+            .risk_signal_verifier
+            .as_ref()
+            .ok_or(())
+            .and_then(|verifier| {
+                verifier
+                    .verify(&envelope, &intent.raw_context_hash, Utc::now())
+                    .map_err(|_| ())
+            })
+            .map(Some),
+        None if parts.headers.contains_key("x-deadbolt-risk-signals")
+            || state.risk_signals_required =>
+        {
+            Err(())
+        }
+        None => Ok(None),
+    };
+    match risk_result {
+        Ok(Some(verified)) => {
+            intent.risk_signals = Some(verified.signals);
+            intent.risk_signal_status = Some("verified".to_owned());
+            intent.risk_signal_key_id = Some(verified.key_id);
+            intent.risk_signal_digest = Some(verified.digest);
+        }
+        Ok(None) => {}
+        Err(()) => {
+            intent.risk_signal_status = Some("rejected".to_owned());
+            record_audit_failure(
+                state,
+                &intent,
+                "risk_signal_verification",
+                &method,
+                &uri,
+                session.as_deref_mut(),
+            )
+            .await?;
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                json!({"error": "risk_signal_verification_failed"}),
+            ));
+        }
+    }
+    parts.headers.remove("x-deadbolt-risk-signals");
 
     let malformed_headers = validate_content_length(&parts.headers, body.len())
         .err()
@@ -723,6 +804,16 @@ impl ResponseStreamFailureAudit {
             schema_version: Some("0.1.0".to_owned()),
             reason: Some("upstream_response_failed".to_owned()),
             raw_context_hash: Some(self.intent.raw_context_hash),
+            risk_signal_status: self.intent.risk_signal_status,
+            risk_signal_key_id: self.intent.risk_signal_key_id,
+            risk_signal_digest: self.intent.risk_signal_digest,
+            child_target_path: self.intent.child_target_path,
+            child_target_sha256: self.intent.child_target_sha256,
+            child_lockfile_path: self.intent.child_lockfile_path,
+            child_lockfile_sha256: self.intent.child_lockfile_sha256,
+            child_resolution_status: self.intent.child_resolution_status,
+            child_executable: self.intent.child_executable,
+            child_arg_count: self.intent.child_arg_count,
             shadow_telemetry,
             node_id: None,
             node_seq_num: None,
@@ -904,6 +995,16 @@ async fn record_audit_entry(
         schema_version: Some("0.1.0".to_owned()),
         reason,
         raw_context_hash: Some(intent.raw_context_hash.clone()),
+        risk_signal_status: intent.risk_signal_status.clone(),
+        risk_signal_key_id: intent.risk_signal_key_id.clone(),
+        risk_signal_digest: intent.risk_signal_digest.clone(),
+        child_target_path: intent.child_target_path.clone(),
+        child_target_sha256: intent.child_target_sha256.clone(),
+        child_lockfile_path: intent.child_lockfile_path.clone(),
+        child_lockfile_sha256: intent.child_lockfile_sha256.clone(),
+        child_resolution_status: intent.child_resolution_status.clone(),
+        child_executable: intent.child_executable.clone(),
+        child_arg_count: intent.child_arg_count,
         shadow_telemetry: state.policy_evaluator.shadow_mode().then(|| {
             intent.shadow_telemetry_with_allowlist(
                 Some(context.method.as_str()),

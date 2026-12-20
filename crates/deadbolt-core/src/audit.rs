@@ -38,6 +38,26 @@ pub struct AuditEntry {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_context_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_signal_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_signal_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_signal_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_target_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_target_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_lockfile_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_lockfile_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_resolution_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_arg_count: Option<u64>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -121,6 +141,26 @@ struct AuditLogLine {
     reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     raw_context_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    risk_signal_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    risk_signal_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    risk_signal_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_target_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_target_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_lockfile_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_lockfile_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_resolution_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_arg_count: Option<u64>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -167,6 +207,26 @@ struct HashMaterial<'a> {
     reason: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     raw_context_hash: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    risk_signal_status: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    risk_signal_key_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    risk_signal_digest: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    child_target_path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    child_target_sha256: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    child_lockfile_path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    child_lockfile_sha256: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    child_resolution_status: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    child_executable: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    child_arg_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shadow_telemetry: Option<&'a serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -368,6 +428,16 @@ impl JsonlHashChainSink {
             schema_version: entry.schema_version,
             reason: entry.reason,
             raw_context_hash: entry.raw_context_hash,
+            risk_signal_status: entry.risk_signal_status,
+            risk_signal_key_id: entry.risk_signal_key_id,
+            risk_signal_digest: entry.risk_signal_digest,
+            child_target_path: entry.child_target_path,
+            child_target_sha256: entry.child_target_sha256,
+            child_lockfile_path: entry.child_lockfile_path,
+            child_lockfile_sha256: entry.child_lockfile_sha256,
+            child_resolution_status: entry.child_resolution_status,
+            child_executable: entry.child_executable,
+            child_arg_count: entry.child_arg_count,
             shadow_telemetry: entry.shadow_telemetry,
             node_id: entry.node_id,
             node_seq_num: entry.node_seq_num,
@@ -729,6 +799,16 @@ fn calculate_hash(line: &AuditLogLine) -> Result<String, DeadboltError> {
         schema_version: line.schema_version.as_deref(),
         reason: line.reason.as_deref(),
         raw_context_hash: line.raw_context_hash.as_deref(),
+        risk_signal_status: line.risk_signal_status.as_deref(),
+        risk_signal_key_id: line.risk_signal_key_id.as_deref(),
+        risk_signal_digest: line.risk_signal_digest.as_deref(),
+        child_target_path: line.child_target_path.as_deref(),
+        child_target_sha256: line.child_target_sha256.as_deref(),
+        child_lockfile_path: line.child_lockfile_path.as_deref(),
+        child_lockfile_sha256: line.child_lockfile_sha256.as_deref(),
+        child_resolution_status: line.child_resolution_status.as_deref(),
+        child_executable: line.child_executable.as_deref(),
+        child_arg_count: line.child_arg_count,
         shadow_telemetry: line.shadow_telemetry.as_ref(),
         node_id: line.node_id.as_deref(),
         node_seq_num: line.node_seq_num,
@@ -778,6 +858,16 @@ mod tests {
             schema_version: Some(AUDIT_SCHEMA_VERSION.to_owned()),
             reason: None,
             raw_context_hash: None,
+            risk_signal_status: None,
+            risk_signal_key_id: None,
+            risk_signal_digest: None,
+            child_target_path: None,
+            child_target_sha256: None,
+            child_lockfile_path: None,
+            child_lockfile_sha256: None,
+            child_resolution_status: None,
+            child_executable: None,
+            child_arg_count: None,
             shadow_telemetry: None,
             node_id: None,
             node_seq_num: None,

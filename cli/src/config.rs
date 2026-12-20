@@ -10,7 +10,9 @@ use std::{
 #[cfg(windows)]
 use std::process::Command;
 
-use deadbolt_core::{DeadboltError, EnforcementMode, EnvSecretBroker, NodeSigner, QuotaManager};
+use deadbolt_core::{
+    DeadboltError, EnforcementMode, EnvSecretBroker, NodeSigner, QuotaManager, RiskSignalVerifier,
+};
 use deadbolt_http::{HttpProxyConfig, SecretHeaderMapping};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use figment::{
@@ -69,7 +71,19 @@ pub struct AppConfig {
     #[serde(default)]
     pub control_plane_url: Option<String>,
     #[serde(default)]
+    pub risk_signals: Option<RiskSignalSettings>,
+    #[serde(default)]
     pub node: NodeIdentityConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RiskSignalSettings {
+    #[serde(default)]
+    pub required: bool,
+    pub trusted_public_keys: HashMap<String, String>,
+    #[serde(default)]
+    pub nonce_journal_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -136,6 +150,44 @@ pub fn load_inventory_signer(path: &Path) -> Result<NodeSigner, ConfigError> {
 }
 
 impl AppConfig {
+    pub fn risk_signal_verifier(&self) -> Result<Option<Arc<RiskSignalVerifier>>, ConfigError> {
+        let Some(settings) = &self.risk_signals else {
+            return Ok(None);
+        };
+        let keys = settings
+            .trusted_public_keys
+            .iter()
+            .map(|(key_id, public_key)| {
+                let bytes = hex::decode(public_key).map_err(|_| {
+                    ConfigError::Invalid(format!(
+                        "risk_signals.trusted_public_keys.{key_id} must be hexadecimal"
+                    ))
+                })?;
+                let bytes: [u8; 32] = bytes.try_into().map_err(|_| {
+                    ConfigError::Invalid(format!(
+                        "risk_signals.trusted_public_keys.{key_id} must contain 32 bytes"
+                    ))
+                })?;
+                let key = VerifyingKey::from_bytes(&bytes).map_err(|_| {
+                    ConfigError::Invalid(format!(
+                        "risk_signals.trusted_public_keys.{key_id} is not a valid Ed25519 key"
+                    ))
+                })?;
+                Ok((key_id.clone(), key))
+            })
+            .collect::<Result<HashMap<_, _>, ConfigError>>()?;
+        Ok(Some(Arc::new(RiskSignalVerifier::new(
+            keys,
+            settings.nonce_journal_path.clone(),
+        )?)))
+    }
+
+    pub fn risk_signals_required(&self) -> bool {
+        self.risk_signals
+            .as_ref()
+            .is_some_and(|settings| settings.required)
+    }
+
     pub fn node_signer(&self, quota: &QuotaManager) -> Result<Arc<NodeSigner>, ConfigError> {
         let state_path = quota.state_path();
         let directory = state_path
@@ -577,6 +629,7 @@ fn resolve_audit_path(base_dir: &Path, configured_path: &Path) -> Result<PathBuf
 mod tests {
     use super::{AppConfig, ConfigEnforcementMode, valid_json_pointer};
     use deadbolt_core::{QuotaManager, QuotaMode};
+    use ed25519_dalek::SigningKey;
     use figment::{
         Figment,
         providers::{Format, Toml},
@@ -619,6 +672,27 @@ mod tests {
             )))
             .extract()?;
         assert!(invalid.node_signer(&quota).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn configures_trusted_risk_signal_keys_and_nonce_journal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let key = SigningKey::from_bytes(&[91; 32]);
+        let config_text = format!(
+            "policy_path = 'policy.rego'\naudit_log_path = 'audit.jsonl'\n[risk_signals]\nrequired = true\nnonce_journal_path = 'risk-nonces.jsonl'\n[risk_signals.trusted_public_keys]\ngateway = '{}'\n",
+            hex::encode(key.verifying_key().to_bytes())
+        );
+        let config: AppConfig = Figment::new().merge(Toml::string(&config_text)).extract()?;
+        assert!(config.risk_signals_required());
+        assert!(config.risk_signal_verifier()?.is_some());
+
+        let invalid: AppConfig = Figment::new()
+            .merge(Toml::string(
+                "policy_path = 'policy.rego'\naudit_log_path = 'audit.jsonl'\n[risk_signals]\nrequired = true\n[risk_signals.trusted_public_keys]\ngateway = '00'\n",
+            ))
+            .extract()?;
+        assert!(invalid.risk_signal_verifier().is_err());
         Ok(())
     }
 

@@ -9,6 +9,7 @@ pub mod lineage;
 pub mod policy;
 pub mod proxy;
 pub mod quota;
+pub mod risk_signals;
 mod telemetry;
 
 pub use audit::{
@@ -24,6 +25,7 @@ pub use lineage::{HandoffVerifier, LineageSession, NodeSigner, SessionHandoffTok
 pub use policy::{EnforcementMode, PolicyDecision, PolicyEvaluator, RegoEvaluator};
 pub use proxy::{HttpMutationContext, NoopRequestMutator, RequestMutator};
 pub use quota::{QuotaManager, QuotaMode, QuotaSession};
+pub use risk_signals::{RiskSignalEnvelope, RiskSignalVerifier, VerifiedRiskSignals};
 
 pub use audit::AuditEntry as AuditEvent;
 pub use error::DeadboltError as CoreError;

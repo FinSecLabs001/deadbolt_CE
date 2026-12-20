@@ -65,9 +65,9 @@ Dependency roles from the manifests:
 | Crate | Public surface |
 |---|---|
 | `deadbolt-compiler` | In `crates/deadbolt-compiler/src/lib.rs`: `CompilerError` (12); `AgentPolicy` (33), `ApiVersion` (43), `AgentPolicyKind` (50), `PolicyMetadata` (56), `PolicySpec` (63), `DefaultAction` (73), `ToolPolicy` (79), `Protocol` (90), `HttpRules` (97), `ArgumentConstraint` (107); `compile_yaml` (124). |
-| `deadbolt-mcp` | `crates/deadbolt-mcp/src/lib.rs:1-8` exposes `protocol`, `proxy`, and re-exports protocol types plus `McpStdioProxy`. `protocol.rs`: `JsonRpcRequest` (6), `JsonRpcResponse` (17), `JsonRpcError` (28), `ToolsCallParams` (37), `ResourceReadParams` (47), `McpOperation` (52); `validate` (60), `operation` (75), `JsonRpcResponse::error` (107). `proxy.rs`: `McpStdioProxy` (87); `new` (104), builders at 131, 138, 143, 148, 153, 158, 164; `run` (173), `run_with_io` (178). |
-| `deadbolt-http` | `crates/deadbolt-http/src/lib.rs:1-3` exposes `proxy` and re-exports `SecretHeaderMapping`, `HttpProxyConfig`, `HttpReverseProxy`. `proxy.rs`: types at 33, 70, 116; `SecretHeaderMapping::new` (40); `HttpReverseProxy::new` (140), builders at 159, 164, 169, 174; `router` (179), `serve` (193), `serve_with_shutdown` (197). |
-| CLI `deadbolt` | Binary `main` at `cli/src/main.rs:97`; command schema is private (`:38-93`). Config types `ConfigError` (cli/src/config.rs:23), `ConfigEnforcementMode` (32), `AppConfig` (52), `NodeIdentityConfig` (78), `HttpProxySettings` (101); inventory signer (117), `node_signer` (139), `load` (202), `http_proxy_config` (243). |
+| `deadbolt-mcp` | `crates/deadbolt-mcp/src/lib.rs:1-8` exposes `protocol`, `proxy`, and `McpStdioProxy`. `proxy.rs` includes risk verifier builder at `:197`, ingress verification at `:212`, and launcher resolution at `:1220-1557`. |
+| `deadbolt-http` | `crates/deadbolt-http/src/lib.rs:1-3` exposes the proxy types. `HttpReverseProxy::with_risk_signal_verifier` is at `proxy.rs:187`; envelope extraction, verification, and header removal are at `:402-451`. |
+| CLI `deadbolt` | Binary `main` at `cli/src/main.rs:97`; config types include `AppConfig` (`cli/src/config.rs:52`), `RiskSignalSettings` (`:81`), `risk_signal_verifier` (`:153`), and required-mode lookup (`:185`). Both proxy commands pass the configured verifier (`cli/src/main.rs:170,198`). |
 
 ## Latest merged change: policy rule IDs in the audit chain
 
@@ -78,12 +78,12 @@ both proxy decision paths:
 
 | Changed file | Change and current source locations |
 |---|---|
-| `crates/deadbolt-core/src/audit.rs` | Optional `AuditEntry.rule_id`, `schema_version`, `reason`, and `raw_context_hash` are declared at `:34-40`; the corresponding `AuditLogLine` fields are at `:117-123` and `HashMaterial` fields at `:163-169`. The writer copies them at `:357-383`; the verifier validates versions at `:605-612,663-667` and reconstructs hash material at `:717-745`. Missing optional fields remain omitted for legacy unversioned `v0.1.0` records. |
+| `crates/deadbolt-core/src/audit.rs` | Optional `AuditEntry` policy, schema, request-digest, MCP launch-resolution and risk-signal provenance fields are mirrored in `AuditLogLine` and `HashMaterial`; absent optional fields preserve legacy JSONL hashes. |
 | `crates/deadbolt-core/src/lineage.rs` | Lifecycle audit entries set `schema_version` to `"0.1.0"` and initialize `reason` and `raw_context_hash` to `None` at `:172-185`; lifecycle events are not policy decisions or intent records. |
-| `crates/deadbolt-http/src/proxy.rs` | Policy allow, deny, and shadow-deny branches pass rule IDs and policy reasons at `:438-475`; `record_audit_entry` stores schema version and intent digest at `:885-922`. Post-policy and streamed-response failures use constant safe categories at `:693-757,865-883`. |
-| `crates/deadbolt-http/tests/reverse_proxy.rs` | Proxy tests read closed audit files, assert all security and lineage fields for allow/deny/shadow-deny, malformed headers, post-policy failures, and custom mutation, then run production verification. |
-| `crates/deadbolt-mcp/src/proxy.rs` | Allow/shadow-deny and policy-deny branches pass decision data at `:734-762`; `audit_entry` stores schema version, sanitized reason, and intent digest at `:839-870`. Lifecycle and ordinary non-policy events omit the reason. |
-| `crates/deadbolt-mcp/tests/stdio_proxy.rs` | Proxy tests read closed audit files and assert all security and lineage fields for allow, deny, and shadow-deny requests, including known context digests and rule IDs. |
+| `crates/deadbolt-http/src/proxy.rs` | HTTP verifies optional risk headers before Rego, stores only verified provenance, and never forwards the risk envelope. |
+| `crates/deadbolt-http/tests/reverse_proxy.rs` | Disk-backed proxy tests cover valid, absent, expired, tampered, and replayed envelopes, Rego outcomes, and production chain verification. |
+| `crates/deadbolt-mcp/src/proxy.rs` | MCP verifies risk metadata before mutation/evaluation, removes it before forwarding, and resolves supported interpreter/package launch targets before spawn. Enforce rejects unresolved targets; Shadow records safe metadata without raw CLI arguments. |
+| `crates/deadbolt-mcp/tests/stdio_proxy.rs` | Disk-backed tests cover pinned target/lockfile hashes, floating `@latest` rejection, Shadow redaction, tamper detection, and signed/invalid/replayed risk inputs. |
 
 Optional `None` fields are omitted from JSONL and `HashMaterial`, preserving
 the serialized shape and original hash input for unversioned legacy `v0.1.0`
@@ -98,6 +98,10 @@ separate, constant rejection categories for `rule_id` and `reason`; failures
 while streaming an upstream response are audited before the body error is
 surfaced. They never store dynamic error strings, credential values, response
 bodies, or raw headers.
+MCP launch target, package/lockfile hashes, resolution status, executable
+basename, and argument count are hash protected; raw arguments are never
+persisted. Risk-signal values and signatures are not copied into audit records;
+only status, trusted key ID, and a digest of the signed envelope are stored.
 
 ## CLI commands and policy compilation
 
@@ -225,6 +229,66 @@ cosign verify-blob --signature "$artifact.sig" --certificate "$artifact.pem" \
   --bundle "$artifact.sigstore.json" --certificate-identity-regexp "$identity" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com "$artifact"
 ```
+
+## MCP child target resolution and signed risk signals
+
+```mermaid
+flowchart LR
+    Cmd["MCP child command"] --> Inspect["Read-only launcher inspection"]
+    Inspect -->|resolved| Evidence["Canonical target + target/lockfile SHA-256"]
+    Inspect -->|unresolved| Mode{"Enforcement mode"}
+    Mode -->|Enforce| Stop["Reject before child spawn"]
+    Mode -->|Shadow| Safe["Record unresolved + executable basename + arg_count"]
+    Evidence --> Intent["CanonicalIntent"]
+    Safe --> Intent
+    Intent --> Audit["AuditEntry / JSONL / HashMaterial"]
+    Envelope["HTTP risk header or MCP _meta envelope"] --> Verify["Ed25519 + request digest + expiry + nonce"]
+    Verify -->|valid| Rego["Read-only input.risk_signals"]
+    Verify -->|invalid/required missing| Reject["Audit rejection; do not evaluate or forward"]
+```
+
+MCP startup inspection is local to `McpStdioProxy`; it does not install
+system-wide hooks and does not execute a target to inspect it. Direct `node`
+and `python` launches require an identifiable script and a nearby recognized
+lockfile. `npx` resolution is limited to an exact pinned SemVer already present
+in local `node_modules`, with a matching `package-lock.json` or
+`npm-shrinkwrap.json` package entry. `uvx` resolution requires `--from` to name
+a local package directory under `.uv-cache`, a `pyproject.toml` project name
+and exact version, and a matching package entry in `uv.lock`. Unknown launcher
+flags, floating versions, missing files/lockfiles, symlinks in package trees,
+or other ambiguity result in `unresolved`. Enforce mode rejects that result
+before spawn; Shadow mode can run but records only the executable basename and
+argument count. Raw command-line arguments are never written to audit. Resolved
+package trees are hashed in sorted relative-path order along with file bytes;
+script and lockfile bytes are SHA-256 hashed. `npx` and `uvx` receive offline
+mode environment settings so startup cannot fetch packages.
+
+Risk envelopes are carried in the `x-deadbolt-risk-signals` HTTP header or
+`params._meta.deadbolt_risk_signals` on MCP requests. Configure trust and
+replay protection in the standalone CLI TOML:
+
+```toml
+[risk_signals]
+required = true
+nonce_journal_path = "risk-signal-nonces.jsonl"
+
+[risk_signals.trusted_public_keys]
+gateway = "<64 hexadecimal Ed25519 public-key characters>"
+```
+
+The signature covers
+`deadbolt-risk-signal-v1` + NUL + canonical JSON containing `key_id`,
+`request_digest`, UTC `expires_at`, UUID `nonce`, and the sorted `signals` map.
+HTTP binds `request_digest` to its canonical method/URI/body digest. MCP
+canonicalizes the parsed request after removing the envelope's `signature` and
+`request_digest` members; this leaves the signals and nonce bound to the request
+without a circular hash. Envelopes outside the 60-second clock-skew window,
+untrusted keys, invalid signatures, malformed envelopes, missing required
+envelopes, and reused nonces fail closed before Rego and forwarding. The
+in-memory nonce cache is TTL-pruned and capped at 10,000 entries; an optional
+JSONL journal preserves consumed nonces across verifier restarts. Only verified
+signals reach `input.risk_signals`; the audit chain stores status, key ID, and
+the signed-envelope digest, never raw signatures or signal values.
 
 ## End-to-end data flow
 
@@ -462,7 +526,7 @@ numbers below refer to source expressions, not generated artifacts.
 | `PolicyDecision::Allow.rule_id` | `crates/deadbolt-core/src/policy.rs:150-152` | Metadata at `policy.rs:31-35`; MCP/HTTP decision branches at `crates/deadbolt-mcp/src/proxy.rs:734-739` and `crates/deadbolt-http/src/proxy.rs:451-461`; copied into both audit entries (`mcp/proxy.rs:839-870`, `http/proxy.rs:885-922`). | `WIRED` to metadata and audit |
 | `PolicyDecision::Deny.reason` | `policy.rs:25-26,80-86,130-162` | Metadata `:36-39`; MCP denial and audit handling `crates/deadbolt-mcp/src/proxy.rs:751-785`; HTTP audit branch `crates/deadbolt-http/src/proxy.rs:438-450`; policy text is sanitized before persistence (`core/src/audit.rs:432-449`). | `WIRED` to metadata, MCP response, and sanitized audit reason; omitted from HTTP denial body |
 | `PolicyDecision::Deny.rule_id` | `policy.rs:25-26,80-86,130-162` | Metadata `:36-39`; MCP error details and HTTP denial response (`mcp/proxy.rs:751-785`; `http/proxy.rs:438-450,874-886`); copied into both audit entries. | `WIRED` to response, metadata, and audit |
-| `PolicyDecision::ShadowDeny.reason` | `policy.rs:26,80-86` | Metadata `:40-45`; proxy branches at `mcp/proxy.rs:740-750` and `http/proxy.rs:463-475` pass it to sanitized audit builders (`mcp/proxy.rs:856-858`; `http/proxy.rs:771-793`). | `WIRED` to metadata and sanitized audit reason |
+| `PolicyDecision::ShadowDeny.reason` | `policy.rs:26,80-86` | Metadata `:40-45`; proxy branches at `mcp/proxy.rs:864-885` and `http/proxy.rs:519-560` pass it to sanitized audit builders (`mcp/proxy.rs:963-983`; `http/proxy.rs:933-997`). | `WIRED` to metadata and sanitized audit reason |
 | `PolicyDecision::ShadowDeny.rule_id` | `policy.rs:26,80-86` | Metadata `:40-45`; proxy branches at MCP `:740-750`, HTTP `:463-475`; copied into both audit entries. | `WIRED` to metadata and audit |
 | Post-policy HTTP failure category | HTTP failure stages in `crates/deadbolt-http/src/proxy.rs:479-660` and streamed-response failures at `:693-757` | `record_audit_failure` / `ResponseStreamFailureAudit` write `decision: deny`, a stable category in `rule_id` and `reason`, and no raw failure details (`:693-757,865-904`). | `WIRED`; credentials, response bodies, and dynamic error strings are excluded |
 | Metadata `decision` | Fixed variant strings in `policy.rs:31-46` | Passed to request mutators by both proxies. | `WIRED`; `HARDCODED DEFAULT` strings are the decision representation |
@@ -470,6 +534,8 @@ numbers below refer to source expressions, not generated artifacts.
 | Metadata `request_id` | Copied from intent in `policy.rs:31-46` | Mutators; HTTP denial body at `http/proxy.rs:874-886`. | `WIRED` |
 | Metadata `reason` | Copied for deny variants in `policy.rs:36-45` | Mutators and MCP denial response; persisted as a sanitized policy category; HTTP post-policy failures use constant, non-sensitive failure categories (`mcp/proxy.rs:751-785,856-858`; `http/proxy.rs:438-475,693-757,865-904`). | `WIRED` to metadata, MCP response, policy and post-policy audit categories; omitted from HTTP denial body |
 | `jit_credentials` metadata | Added after allow in `policy.rs:164-187` | HTTP checks mutator credential behavior at `crates/deadbolt-http/src/proxy.rs:479-494`. | `WIRED`; not a `PolicyDecision` field |
+| `CanonicalIntent.risk_signals` | Verified at MCP metadata ingress (`crates/deadbolt-mcp/src/proxy.rs:212-230`) or HTTP header ingress (`crates/deadbolt-http/src/proxy.rs:402-451`) | Read-only Rego input at `crates/deadbolt-core/src/policy.rs:136`; never copied into audit or forwarded as ingress metadata. | `WIRED` only after successful signature, digest, expiry, and nonce validation |
+| Risk envelope provenance | Domain-separated Ed25519, trusted key, digest, expiry, and nonce checks (`crates/deadbolt-core/src/risk_signals.rs:18-179`) | Verified/rejected status, key ID, and signed-envelope digest are hash protected in audit (`audit.rs:42-46,145-149,211-215,431-433,802-804`). | `WIRED`; raw signature and signal values are not persisted |
 
 ### Compiler schema: `AgentPolicy`, `PolicySpec`, and `ToolPolicy`
 
@@ -517,7 +583,10 @@ and `PolicyMetadata` declarations are at `:45-62`.
 | `CanonicalIntent.action` | MCP derives the action at `mcp/proxy.rs:620-622` using `tool_action` (`:1009-1016`); HTTP lowercases the method (`http/proxy.rs:351-370`) | Evaluator and audit. | `WIRED` |
 | `CanonicalIntent.resource` | MCP uses tool arguments and resource reads (`mcp/proxy.rs:565-648,985-1007`); HTTP URI path (`http/proxy.rs:351-370`) | Canonicalization `crates/deadbolt-core/src/intent.rs:45-61`, policy and audit. | `WIRED` |
 | `CanonicalIntent.parameters` | MCP request data (`mcp/proxy.rs:565-648`); HTTP body (`http/proxy.rs:351-368,976-988`) | Evaluator `policy.rs:114-125`; telemetry `intent.rs:30-42`. | `WIRED` |
-| `CanonicalIntent.raw_context_hash` | MCP raw-request SHA-256 (`mcp/proxy.rs:965-982`); HTTP method/URI/body digest (`http/proxy.rs:351-369,962-988`) | Evaluator input `policy.rs:114-125`; both audit builders copy the digest (`mcp/proxy.rs:856-858`; `http/proxy.rs:885-922`). | `WIRED` to policy and persisted audit |
+| `CanonicalIntent.raw_context_hash` | MCP raw-request SHA-256 (`mcp/proxy.rs:1129,1144-1159`); HTTP method/URI/body digest (`http/proxy.rs:369,388`) | Evaluator input `policy.rs:114-125`; both audit builders copy the digest (`mcp/proxy.rs:983`; `http/proxy.rs:997`). | `WIRED` to policy and persisted audit |
+| `CanonicalIntent.risk_signals` | HTTP signed header and MCP signed `_meta` envelope (`http/proxy.rs:402-451`; `mcp/proxy.rs:212-230`) | Read-only `input.risk_signals` in `policy.rs:136`; never serialized into audit. | `WIRED` only after verification |
+| `CanonicalIntent.raw_context_hash` with signed signals | HTTP's method/URI/body digest (`http/proxy.rs:369`); MCP canonicalizes the parsed request after removing envelope `signature` and `request_digest` (`mcp/proxy.rs:1144-1159`). | Envelope digest is checked by `RiskSignalVerifier::verify` (`core/risk_signals.rs:105-115`). | `WIRED`; signature field is excluded, avoiding circular hashing |
+| `CanonicalIntent` MCP launch-resolution fields | `resolve_child_command` inspects npx/uvx/node/python before spawn (`mcp/proxy.rs:1220-1557`); intent metadata is attached at `:1008-1017`. | Target/lockfile paths and SHA-256, resolution status, executable basename and argument count flow to audit (`mcp/proxy.rs:963-993`). | `WIRED`; raw arguments are never stored |
 | `AuditEntry.timestamp` | MCP `mcp/proxy.rs:839-870`; HTTP `http/proxy.rs:885-922` | Audit line and hash material (`crates/deadbolt-core/src/audit.rs:105-189,357-383,717-745`). | `WIRED` |
 | `AuditEntry.request_id` | Both audit builders above | Persisted and hashed at audit locations above. | `WIRED` |
 | `AuditEntry.actor` | Both audit builders | Persisted and hashed. | `WIRED` |
@@ -535,10 +604,13 @@ and `PolicyMetadata` declarations are at `:45-62`.
 | `AuditEntry.session_seq` | Initialized `None`; lineage may populate | Persisted/hashed and checked for continuity. | `WIRED` conditionally |
 | `AuditEntry.prev_session_hash` | Initialized `None`; lineage may populate | Persisted/hashed and checked for continuity. | `WIRED` conditionally |
 | `AuditEntry.pid` | Initialized `None`; lineage may populate | Persisted/hashed. | `WIRED` conditionally |
-| `AuditEntry.rule_id` | Optional field at `audit.rs:34`; populated from policy decisions in MCP `proxy.rs:734-785,856-870` and HTTP `proxy.rs:438-475,885-922`; lifecycle events use `None`, while post-policy and response-stream failure events use fixed categories. | Optional `AuditLogLine` field (`audit.rs:117`), copied at `:357-383`, and included in `HashMaterial` and reconstruction (`:163,717-745`). | `WIRED`; omitted for `None`, included in the hash when present |
-| `AuditEntry.schema_version` | Optional field at `audit.rs:36`; proxies set `"0.1.0"` (`mcp/proxy.rs:856`; `http/proxy.rs:904`); lifecycle entries also set it (`core/lineage.rs:183`). | Persisted at `AuditLogLine.schema_version` (`audit.rs:119`) and hashed through `HashMaterial.schema_version` (`:165,717-745`). Writers and verifiers accept absent legacy `v0.1.0` or `"0.1.0"` and reject other versions (`:292-297,605-612,663-667`). | `WIRED`; legacy-optional and version-validated |
-| `AuditEntry.reason` | Optional field at `audit.rs:38`; populated from policy deny/shadow-deny decisions and sanitized (`mcp/proxy.rs:740-762,856-858`; `http/proxy.rs:438-475,885-922`) or set to a constant post-policy failure category (`http/proxy.rs:693-757,865-883`). | Persisted at `AuditLogLine.reason` (`audit.rs:121`) and hashed through `HashMaterial.reason` (`:167,717-745`); absent on allow and ordinary lifecycle events. | `WIRED` for policy denials and categorized HTTP rejection events; optional and hash-protected |
-| `AuditEntry.raw_context_hash` | Optional field at `audit.rs:40`; copied from `CanonicalIntent` in MCP and HTTP builders (`mcp/proxy.rs:858`; `http/proxy.rs:906`); lifecycle entries use `None` (`core/lineage.rs:185`). | Persisted at `AuditLogLine.raw_context_hash` (`audit.rs:123`) and hashed through `HashMaterial.raw_context_hash` (`:169,717-745`). | `WIRED` for intent records; optional and hash-protected |
+| `AuditEntry.rule_id` | Optional field at `audit.rs:34`; populated from policy decisions in MCP `proxy.rs:857-885` and HTTP `proxy.rs:519-560`; lifecycle events use `None`, while post-policy and response-stream failure events use fixed categories. | Optional `AuditLogLine` field (`audit.rs:137`), copied at `:427-440`, and included in `HashMaterial` and reconstruction (`:203,798`). | `WIRED`; omitted for `None`, included in the hash when present |
+| `AuditEntry.schema_version` | Optional field at `audit.rs:36`; proxies set `"0.1.0"` (`mcp/proxy.rs:981`; `http/proxy.rs:995`); lifecycle entries also set it (`core/lineage.rs:183`). | Persisted at `AuditLogLine.schema_version` (`audit.rs:139`) and hashed through `HashMaterial.schema_version` (`:205,787-823`). Writers and verifiers accept absent legacy `v0.1.0` or `"0.1.0"` and reject other versions (`:352-356,673-679,733-737`). | `WIRED`; legacy-optional and version-validated |
+| `AuditEntry.reason` | Optional field at `audit.rs:38`; copied into the MCP audit entry (`mcp/proxy.rs:963-983`) and HTTP audit entry (`http/proxy.rs:976-997`); HTTP post-policy failures use constant, non-sensitive failure categories (`http/proxy.rs:956-974`). | Persisted at `AuditLogLine.reason` (`audit.rs:141`) and hashed through `HashMaterial.reason` (`:207,787-823`); absent on allow and ordinary lifecycle events. | `WIRED` for policy denials and categorized HTTP rejection events; optional and hash-protected |
+| `AuditEntry.raw_context_hash` | Optional field at `audit.rs:40`; copied from `CanonicalIntent` in MCP and HTTP builders (`mcp/proxy.rs:983`; `http/proxy.rs:997`); lifecycle entries use `None` (`core/lineage.rs:185`). | Persisted at `AuditLogLine.raw_context_hash` (`audit.rs:143`) and hashed through `HashMaterial.raw_context_hash` (`:209,787-823`). | `WIRED` for intent records; optional and hash-protected |
+| `AuditEntry.child_target_path`, `child_target_sha256`, `child_lockfile_path`, `child_lockfile_sha256` | MCP resolver and audit builder (`mcp/proxy.rs:1220-1557,963-993`) | Optional persisted fields and matching `HashMaterial` (`audit.rs:48-54,151-157,217-223,434-440,805-808`). | `WIRED` for recognized interpreter launches; legacy records omit fields |
+| `AuditEntry.child_resolution_status`, `child_executable`, `child_arg_count` | Resolver records `resolved` or `unresolved`, basename, and count (`mcp/proxy.rs:1220-1259`); builder never serializes CLI arguments (`:963-993`). | Optional JSONL and hash material (`audit.rs:56-60,159-163,225-229,438-440,809-811`). | `WIRED`; Enforce fails before unresolved spawn; Shadow records safe metadata |
+| `AuditEntry.risk_signal_status`, `risk_signal_key_id`, `risk_signal_digest` | HTTP/MCP verified and rejected ingress outcomes (`http/proxy.rs:402-451`; `mcp/proxy.rs:212-230,485-505`) | Optional persisted and hashed fields (`audit.rs:42-46,145-149,211-215,431-433,802-804`). | `WIRED`; raw signatures and signal maps are not persisted |
 
 ### Request and context structs
 

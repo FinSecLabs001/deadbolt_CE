@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    fs,
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -12,7 +13,8 @@ use chrono::Utc;
 use deadbolt_core::{
     AuditEntry, AuditSink, CanonicalIntent, DeadboltError, FilePathGuard, LineageSession,
     NodeSigner, NoopRequestMutator, PolicyDecision, PolicyEvaluator, QuotaManager, RequestMutator,
-    SecretBroker, SessionHandoffToken, sanitize_policy_reason,
+    RiskSignalEnvelope, RiskSignalVerifier, SecretBroker, SessionHandoffToken, VerifiedRiskSignals,
+    sanitize_policy_reason,
 };
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
@@ -103,6 +105,20 @@ pub struct McpStdioProxy {
     node_signer: Option<Arc<NodeSigner>>,
     active_lineage: Option<Arc<Mutex<LineageSession>>>,
     child_startup_verifier: Option<ChildStartupVerifier>,
+    launch_resolution: Option<ChildResolution>,
+    risk_signal_verifier: Option<Arc<RiskSignalVerifier>>,
+    risk_signals_required: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ChildResolution {
+    executable: String,
+    arg_count: u64,
+    status: &'static str,
+    target_path: Option<String>,
+    target_sha256: Option<String>,
+    lockfile_path: Option<String>,
+    lockfile_sha256: Option<String>,
 }
 
 impl McpStdioProxy {
@@ -130,6 +146,9 @@ impl McpStdioProxy {
             node_signer: None,
             active_lineage: None,
             child_startup_verifier: None,
+            launch_resolution: None,
+            risk_signal_verifier: None,
+            risk_signals_required: false,
         }
     }
 
@@ -175,9 +194,41 @@ impl McpStdioProxy {
         self
     }
 
+    pub fn with_risk_signal_verifier(
+        mut self,
+        verifier: Arc<RiskSignalVerifier>,
+        required: bool,
+    ) -> Self {
+        self.risk_signal_verifier = Some(verifier);
+        self.risk_signals_required = required;
+        self
+    }
+
     pub async fn run(self) -> Result<(), DeadboltError> {
         self.run_with_io(tokio::io::stdin(), tokio::io::stdout())
             .await
+    }
+
+    fn verify_risk_signals(
+        &self,
+        request: &JsonRpcRequest,
+        raw_request: &[u8],
+    ) -> Result<Option<VerifiedRiskSignals>, ()> {
+        let value = request.params.pointer("/_meta/deadbolt_risk_signals");
+        let Some(value) = value else {
+            return if self.risk_signals_required {
+                Err(())
+            } else {
+                Ok(None)
+            };
+        };
+        let verifier = self.risk_signal_verifier.as_ref().ok_or(())?;
+        let envelope: RiskSignalEnvelope = serde_json::from_value(value.clone()).map_err(|_| ())?;
+        let digest = mcp_raw_context_hash(raw_request);
+        verifier
+            .verify(&envelope, &digest, Utc::now())
+            .map(Some)
+            .map_err(|_| ())
     }
 
     pub async fn run_with_io<R, W>(
@@ -201,6 +252,21 @@ impl McpStdioProxy {
         })?;
         let child_dir =
             resolve_child_directory(&current_dir, self.command.as_std().get_current_dir());
+        self.launch_resolution = resolve_child_command(&self.command, &child_dir);
+        if self
+            .launch_resolution
+            .as_ref()
+            .is_some_and(|resolution| resolution.status == "unresolved")
+            && !self.policy_evaluator.shadow_mode()
+        {
+            let executable = self
+                .launch_resolution
+                .as_ref()
+                .map_or("unknown", |resolution| resolution.executable.as_str());
+            return Err(DeadboltError::McpProxy(format!(
+                "could not resolve MCP child target for {executable} in enforce mode"
+            )));
+        }
         let roots = if self.allowed_roots.is_empty() {
             vec![current_dir]
         } else {
@@ -209,6 +275,17 @@ impl McpStdioProxy {
         let path_guard = FilePathGuard::new(&child_dir, &roots)?;
         self.command.env_clear();
         self.command.envs(&self.extra_child_env);
+        if let Some(launch) = &self.launch_resolution {
+            match launch.executable.as_str() {
+                "npx" => {
+                    self.command.env("npm_config_offline", "true");
+                }
+                "uvx" => {
+                    self.command.env("UV_OFFLINE", "1");
+                }
+                _ => {}
+            }
+        }
         for secret_name in &self.secret_names {
             let secret = self.secret_broker.resolve(secret_name).await?;
             self.command.env(secret_name, secret.expose_secret());
@@ -405,14 +482,51 @@ impl McpStdioProxy {
                     meta.remove("deadbolt_session_token");
                 }
             }
+            let verified_risk = match self.verify_risk_signals(&request, &input_line) {
+                Ok(verified) => verified,
+                Err(_) => {
+                    let mut intent = intent_for_request(
+                        Uuid::new_v4(),
+                        &request.method,
+                        &request.method,
+                        request.params.clone(),
+                        &input_line,
+                    );
+                    intent.risk_signal_status = Some("rejected".to_owned());
+                    self.deny_request(
+                        &request,
+                        &intent,
+                        "risk_signal_verification",
+                        "risk-signal verification failed".to_owned(),
+                        None,
+                        &output,
+                    )
+                    .await?;
+                    continue;
+                }
+            };
+
             if request.method == "tools/call" {
                 self.request_mutator
                     .sanitize_mcp_call(&mut request.params)
                     .await?;
             }
             let forward = self
-                .handle_request(&request, &input_line, &output, &path_guard)
+                .handle_request(
+                    &request,
+                    &input_line,
+                    &output,
+                    &path_guard,
+                    verified_risk.as_ref(),
+                )
                 .await?;
+            if let Some(meta) = request
+                .params
+                .get_mut("_meta")
+                .and_then(Value::as_object_mut)
+            {
+                meta.remove("deadbolt_risk_signals");
+            }
             if let Some(decision_meta) = forward {
                 if let Some(decision_meta) = decision_meta {
                     self.request_mutator
@@ -541,6 +655,7 @@ impl McpStdioProxy {
         raw_request: &[u8],
         output: &Arc<Mutex<W>>,
         path_guard: &FilePathGuard,
+        risk_signals: Option<&VerifiedRiskSignals>,
     ) -> Result<Option<Option<Value>>, DeadboltError>
     where
         W: AsyncWrite + Unpin + Send,
@@ -548,7 +663,8 @@ impl McpStdioProxy {
         let request_id = Uuid::new_v4();
         match request.operation() {
             Ok(McpOperation::PassThrough) => {
-                let intent = intent_for_passthrough(request, request_id, raw_request);
+                let mut intent = intent_for_passthrough(request, request_id, raw_request);
+                attach_risk_signals(&mut intent, risk_signals);
                 self.audit_sink
                     .record(self.audit_entry(&intent, "passthrough", None, None))
                     .await?;
@@ -570,6 +686,7 @@ impl McpStdioProxy {
                         params.arguments,
                         raw_request,
                     );
+                    attach_risk_signals(&mut intent, risk_signals);
                     intent.tool_name = Some(params.name);
                     self.deny_request(request, &intent, rule_id, error.to_string(), None, output)
                         .await?;
@@ -583,6 +700,7 @@ impl McpStdioProxy {
                         params.arguments,
                         raw_request,
                     );
+                    attach_risk_signals(&mut intent, risk_signals);
                     intent.tool_name = Some(params.name);
                     self.deny_request(
                         request,
@@ -605,6 +723,7 @@ impl McpStdioProxy {
                             params.arguments,
                             raw_request,
                         );
+                        attach_risk_signals(&mut intent, risk_signals);
                         intent.tool_name = Some(params.name);
                         self.deny_request(
                             request,
@@ -626,6 +745,7 @@ impl McpStdioProxy {
                     params.arguments,
                     raw_request,
                 );
+                attach_risk_signals(&mut intent, risk_signals);
                 intent.tool_name = Some(params.name);
                 Ok(self
                     .authorize_request(request, intent, output)
@@ -633,26 +753,28 @@ impl McpStdioProxy {
                     .map(Some))
             }
             Ok(McpOperation::ResourceRead(params)) => {
-                let intent = intent_for_request(
+                let mut intent = intent_for_request(
                     request_id,
                     "read",
                     &params.uri,
                     json!({ "uri": params.uri }),
                     raw_request,
                 );
+                attach_risk_signals(&mut intent, risk_signals);
                 Ok(self
                     .authorize_request(request, intent, output)
                     .await?
                     .map(|_| None))
             }
             Ok(McpOperation::Unsupported) => {
-                let intent = intent_for_request(
+                let mut intent = intent_for_request(
                     request_id,
                     &request.method,
                     &request.method,
                     request.params.clone(),
                     raw_request,
                 );
+                attach_risk_signals(&mut intent, risk_signals);
                 self.deny_request(
                     request,
                     &intent,
@@ -668,13 +790,14 @@ impl McpStdioProxy {
                 Ok(None)
             }
             Err(reason) => {
-                let intent = intent_for_request(
+                let mut intent = intent_for_request(
                     request_id,
                     &request.method,
                     &request.method,
                     request.params.clone(),
                     raw_request,
                 );
+                attach_risk_signals(&mut intent, risk_signals);
                 self.audit_sink
                     .record(self.audit_entry(&intent, "invalid_request", None, None))
                     .await?;
@@ -688,12 +811,13 @@ impl McpStdioProxy {
     async fn authorize_request<W>(
         &self,
         request: &JsonRpcRequest,
-        intent: CanonicalIntent,
+        mut intent: CanonicalIntent,
         output: &Arc<Mutex<W>>,
     ) -> Result<Option<Value>, DeadboltError>
     where
         W: AsyncWrite + Unpin + Send,
     {
+        self.attach_launch_resolution(&mut intent);
         let canonical_intent = match intent.clone().canonicalize(None) {
             Ok(intent) => intent,
             Err(error) => {
@@ -843,6 +967,7 @@ impl McpStdioProxy {
         rule_id: Option<&str>,
         reason: Option<&str>,
     ) -> AuditEntry {
+        let launch = self.launch_resolution.as_ref();
         AuditEntry {
             timestamp: intent.timestamp,
             request_id: intent.request_id,
@@ -856,6 +981,16 @@ impl McpStdioProxy {
             schema_version: Some("0.1.0".to_owned()),
             reason: reason.map(sanitize_policy_reason),
             raw_context_hash: Some(intent.raw_context_hash.clone()),
+            risk_signal_status: intent.risk_signal_status.clone(),
+            risk_signal_key_id: intent.risk_signal_key_id.clone(),
+            risk_signal_digest: intent.risk_signal_digest.clone(),
+            child_target_path: launch.and_then(|value| value.target_path.clone()),
+            child_target_sha256: launch.and_then(|value| value.target_sha256.clone()),
+            child_lockfile_path: launch.and_then(|value| value.lockfile_path.clone()),
+            child_lockfile_sha256: launch.and_then(|value| value.lockfile_sha256.clone()),
+            child_resolution_status: launch.map(|value| value.status.to_owned()),
+            child_executable: launch.map(|value| value.executable.clone()),
+            child_arg_count: launch.map(|value| value.arg_count),
             shadow_telemetry: self.policy_evaluator.shadow_mode().then(|| {
                 intent.shadow_telemetry_with_allowlist(None, None, &self.shadow_value_allowlist)
             }),
@@ -867,6 +1002,18 @@ impl McpStdioProxy {
             session_seq: None,
             prev_session_hash: None,
             pid: None,
+        }
+    }
+
+    fn attach_launch_resolution(&self, intent: &mut CanonicalIntent) {
+        if let Some(launch) = &self.launch_resolution {
+            intent.child_target_path = launch.target_path.clone();
+            intent.child_target_sha256 = launch.target_sha256.clone();
+            intent.child_lockfile_path = launch.lockfile_path.clone();
+            intent.child_lockfile_sha256 = launch.lockfile_sha256.clone();
+            intent.child_resolution_status = Some(launch.status.to_owned());
+            intent.child_executable = Some(launch.executable.clone());
+            intent.child_arg_count = Some(launch.arg_count);
         }
     }
 }
@@ -979,7 +1126,45 @@ fn intent_for_request(
         action: action.to_owned(),
         resource: resource.to_owned(),
         parameters,
-        raw_context_hash: hex::encode(Sha256::digest(raw_request)),
+        raw_context_hash: mcp_raw_context_hash(raw_request),
+        risk_signals: None,
+        risk_signal_status: None,
+        risk_signal_key_id: None,
+        risk_signal_digest: None,
+        child_target_path: None,
+        child_target_sha256: None,
+        child_lockfile_path: None,
+        child_lockfile_sha256: None,
+        child_resolution_status: None,
+        child_executable: None,
+        child_arg_count: None,
+    }
+}
+
+fn mcp_raw_context_hash(raw_request: &[u8]) -> String {
+    let Ok(mut frame) = serde_json::from_slice::<Value>(raw_request) else {
+        return hex::encode(Sha256::digest(raw_request));
+    };
+    let Some(envelope) = frame
+        .pointer_mut("/params/_meta/deadbolt_risk_signals")
+        .and_then(Value::as_object_mut)
+    else {
+        return hex::encode(Sha256::digest(raw_request));
+    };
+    envelope.remove("signature");
+    envelope.remove("request_digest");
+    match serde_json::to_vec(&frame) {
+        Ok(canonical) => hex::encode(Sha256::digest(canonical)),
+        Err(_) => hex::encode(Sha256::digest(raw_request)),
+    }
+}
+
+fn attach_risk_signals(intent: &mut CanonicalIntent, verified: Option<&VerifiedRiskSignals>) {
+    if let Some(verified) = verified {
+        intent.risk_signals = Some(verified.signals.clone());
+        intent.risk_signal_status = Some("verified".to_owned());
+        intent.risk_signal_key_id = Some(verified.key_id.clone());
+        intent.risk_signal_digest = Some(verified.digest.clone());
     }
 }
 
@@ -1032,11 +1217,353 @@ fn resolve_child_directory(current_dir: &Path, configured: Option<&Path>) -> Pat
     }
 }
 
+fn resolve_child_command(command: &Command, child_dir: &Path) -> Option<ChildResolution> {
+    let standard = command.as_std();
+    let executable = Path::new(standard.get_program())
+        .file_name()
+        .unwrap_or(standard.get_program())
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let executable = executable
+        .strip_suffix(".exe")
+        .or_else(|| executable.strip_suffix(".cmd"))
+        .unwrap_or(&executable)
+        .to_owned();
+    if !matches!(
+        executable.as_str(),
+        "npx" | "uvx" | "node" | "python" | "python3"
+    ) {
+        return None;
+    }
+
+    let args: Vec<String> = standard
+        .get_args()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    let unresolved = || ChildResolution {
+        executable: executable.clone(),
+        arg_count: args.len() as u64,
+        status: "unresolved",
+        target_path: None,
+        target_sha256: None,
+        lockfile_path: None,
+        lockfile_sha256: None,
+    };
+    let resolved = match executable.as_str() {
+        "node" | "python" | "python3" => resolve_script(&executable, &args, child_dir),
+        "npx" => resolve_npm_package(&args, child_dir),
+        "uvx" => resolve_uv_package(&args, child_dir),
+        _ => None,
+    };
+    Some(match resolved {
+        Some((target_path, target_sha256, lockfile_path, lockfile_sha256)) => ChildResolution {
+            executable,
+            arg_count: args.len() as u64,
+            status: "resolved",
+            target_path: Some(target_path),
+            target_sha256: Some(target_sha256),
+            lockfile_path: Some(lockfile_path),
+            lockfile_sha256: Some(lockfile_sha256),
+        },
+        None => unresolved(),
+    })
+}
+
+fn resolve_script(
+    executable: &str,
+    args: &[String],
+    child_dir: &Path,
+) -> Option<(String, String, String, String)> {
+    let mut script = None;
+    let mut parse_flags = true;
+    for argument in args {
+        if parse_flags && argument == "--" {
+            parse_flags = false;
+            continue;
+        }
+        if parse_flags && argument.starts_with('-') {
+            return None;
+        }
+        script = Some(argument);
+        break;
+    }
+    let script_path = child_dir.join(script?);
+    let script_path = script_path.canonicalize().ok()?;
+    if !script_path.is_file() {
+        return None;
+    }
+    let lock_names: &[&str] = if executable == "node" {
+        &[
+            "package-lock.json",
+            "npm-shrinkwrap.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+        ]
+    } else {
+        &[
+            "uv.lock",
+            "poetry.lock",
+            "Pipfile.lock",
+            "requirements.lock",
+        ]
+    };
+    let lockfile = find_lockfile(script_path.parent()?, lock_names)?;
+    Some((
+        script_path.to_string_lossy().into_owned(),
+        hash_file(&script_path)?,
+        lockfile.to_string_lossy().into_owned(),
+        hash_file(&lockfile)?,
+    ))
+}
+
+fn resolve_npm_package(
+    args: &[String],
+    child_dir: &Path,
+) -> Option<(String, String, String, String)> {
+    let mut packages = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let argument = args.get(index)?;
+        if matches!(argument.as_str(), "-y" | "--yes" | "--no") {
+            index += 1;
+            continue;
+        }
+        if argument == "-p" || argument == "--package" {
+            index += 1;
+            packages.push(args.get(index)?.as_str());
+            index += 1;
+            continue;
+        }
+        if let Some(package) = argument.strip_prefix("--package=") {
+            packages.push(package);
+            index += 1;
+            continue;
+        }
+        if argument.starts_with('-') {
+            return None;
+        }
+        packages.push(argument);
+        break;
+    }
+    if packages.len() != 1 {
+        return None;
+    }
+    let (name, version) = pinned_npm_package(packages[0])?;
+    let package_dir = child_dir
+        .join("node_modules")
+        .join(&name)
+        .canonicalize()
+        .ok()?;
+    if !package_dir.is_dir() {
+        return None;
+    }
+    let lockfile = find_lockfile(child_dir, &["package-lock.json", "npm-shrinkwrap.json"])?;
+    let package_json = fs::read(package_dir.join("package.json")).ok()?;
+    let metadata: serde_json::Value = serde_json::from_slice(&package_json).ok()?;
+    if metadata.get("version")?.as_str()? != version {
+        return None;
+    }
+    let lock_text = fs::read_to_string(&lockfile).ok()?;
+    let lock: serde_json::Value = serde_json::from_str(&lock_text).ok()?;
+    let lock_package = lock.get("packages")?.get(format!("node_modules/{name}"))?;
+    if lock_package.get("version")?.as_str()? != version {
+        return None;
+    }
+    let target = npm_binary_path(&package_dir, &metadata)?;
+    let target = target.canonicalize().ok()?;
+    if !target.starts_with(&package_dir) || !target.is_file() {
+        return None;
+    }
+    Some((
+        target.to_string_lossy().into_owned(),
+        hash_directory(&package_dir)?,
+        lockfile.to_string_lossy().into_owned(),
+        hash_file(&lockfile)?,
+    ))
+}
+
+fn pinned_npm_package(specifier: &str) -> Option<(String, &str)> {
+    let separator = specifier.rfind('@')?;
+    if separator == 0 || separator + 1 == specifier.len() {
+        return None;
+    }
+    let name = &specifier[..separator];
+    let version = &specifier[separator + 1..];
+    let segments: Vec<&str> = name.split('/').collect();
+    let valid_name = if name.starts_with('@') {
+        segments.len() == 2
+            && segments[0].len() > 1
+            && segments[1] != "."
+            && segments[1] != ".."
+            && segments.iter().all(|segment| {
+                segment
+                    .trim_start_matches('@')
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+            })
+    } else {
+        segments.len() == 1
+            && name != "."
+            && name != ".."
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    };
+    if !valid_name || !is_pinned_semver(version) {
+        return None;
+    }
+    Some((name.to_owned(), version))
+}
+
+fn is_pinned_semver(version: &str) -> bool {
+    let components: Vec<&str> = version.split('.').collect();
+    components.len() == 3
+        && components.iter().all(|component| {
+            !component.is_empty() && component.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+fn npm_binary_path(package_dir: &Path, metadata: &serde_json::Value) -> Option<PathBuf> {
+    let binary = metadata.get("bin")?;
+    let selected = match binary {
+        serde_json::Value::String(path) => path.as_str(),
+        serde_json::Value::Object(paths) => {
+            let package_name = metadata.get("name")?.as_str()?.rsplit('/').next()?;
+            paths
+                .get(package_name)
+                .or_else(|| paths.values().next())?
+                .as_str()?
+        }
+        _ => return None,
+    };
+    Some(package_dir.join(selected))
+}
+
+fn resolve_uv_package(
+    args: &[String],
+    child_dir: &Path,
+) -> Option<(String, String, String, String)> {
+    let mut package_spec = None;
+    let mut index = 0;
+    while index < args.len() {
+        let argument = args.get(index)?;
+        if argument == "--from" {
+            index += 1;
+            package_spec = Some(args.get(index)?.as_str());
+            index += 1;
+            continue;
+        }
+        if argument.starts_with('-') {
+            return None;
+        }
+        if package_spec.is_some() {
+            break;
+        }
+        package_spec = Some(argument);
+        break;
+    }
+    let specifier = package_spec?;
+    let package_dir = child_dir.join(specifier).canonicalize().ok()?;
+    let cache_dir = child_dir.join(".uv-cache").canonicalize().ok()?;
+    if !package_dir.starts_with(&cache_dir) || !package_dir.is_dir() {
+        return None;
+    }
+    let pyproject: toml::Value =
+        toml::from_str(&fs::read_to_string(package_dir.join("pyproject.toml")).ok()?).ok()?;
+    let name = pyproject.get("project")?.get("name")?.as_str()?;
+    let version = pyproject.get("project")?.get("version")?.as_str()?;
+    if !is_pinned_semver(version) {
+        return None;
+    }
+    let lockfile = find_lockfile(child_dir, &["uv.lock"])?;
+    let lock_text = fs::read_to_string(&lockfile).ok()?;
+    let lock: UvLock = toml::from_str(&lock_text).ok()?;
+    if !lock
+        .package
+        .iter()
+        .any(|package| package.name == name && package.version == version)
+    {
+        return None;
+    }
+    Some((
+        package_dir.to_string_lossy().into_owned(),
+        hash_directory(&package_dir)?,
+        lockfile.to_string_lossy().into_owned(),
+        hash_file(&lockfile)?,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+struct UvLock {
+    package: Vec<UvLockPackage>,
+}
+
+#[derive(serde::Deserialize)]
+struct UvLockPackage {
+    name: String,
+    version: String,
+}
+
+fn find_lockfile(start: &Path, candidates: &[&str]) -> Option<PathBuf> {
+    let mut directory = Some(start);
+    while let Some(current) = directory {
+        for candidate in candidates {
+            let path = current.join(candidate);
+            if path.is_file() {
+                return path.canonicalize().ok();
+            }
+        }
+        directory = current.parent();
+    }
+    None
+}
+
+fn hash_file(path: &Path) -> Option<String> {
+    Some(hex::encode(Sha256::digest(fs::read(path).ok()?)))
+}
+
+fn hash_directory(path: &Path) -> Option<String> {
+    let mut files = Vec::new();
+    collect_files(path, path, &mut files)?;
+    files.sort();
+    let mut digest = Sha256::new();
+    for (relative, file) in files {
+        digest.update(relative.to_string_lossy().as_bytes());
+        digest.update([0]);
+        digest.update(fs::read(file).ok()?);
+        digest.update([0]);
+    }
+    Some(hex::encode(digest.finalize()))
+}
+
+fn collect_files(root: &Path, directory: &Path, files: &mut Vec<(PathBuf, PathBuf)>) -> Option<()> {
+    let mut entries = fs::read_dir(directory)
+        .ok()?
+        .map(|entry| entry.ok())
+        .collect::<Option<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let metadata = entry.file_type().ok()?;
+        if metadata.is_dir() {
+            collect_files(root, &path, files)?;
+        } else if metadata.is_file() {
+            files.push((path.strip_prefix(root).ok()?.to_path_buf(), path));
+        } else if metadata.is_symlink() {
+            return None;
+        }
+    }
+    Some(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{resolve_child_directory, resource_from_tool_arguments, tool_action};
+    use super::{
+        resolve_child_command, resolve_child_directory, resource_from_tool_arguments, tool_action,
+    };
     use serde_json::json;
     use std::path::Path;
+    use tokio::process::Command;
 
     #[test]
     fn maps_tool_name_and_path_to_policy_inputs() {
@@ -1068,5 +1595,122 @@ mod tests {
             resolve_child_directory(current, Some(Path::new("child"))),
             Path::new("workspace").join("child")
         );
+    }
+
+    #[test]
+    fn resolves_pinned_npx_artifact_and_lockfile_from_local_package_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let package = directory.path().join("node_modules").join("sample-tool");
+        std::fs::create_dir_all(package.join("bin"))?;
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"sample-tool","version":"1.2.3","bin":"bin/run.js"}"#,
+        )?;
+        std::fs::write(package.join("bin").join("run.js"), "process.exit(0);\n")?;
+        let lockfile = directory.path().join("package-lock.json");
+        std::fs::write(
+            &lockfile,
+            r#"{"lockfileVersion":3,"packages":{"node_modules/sample-tool":{"version":"1.2.3"}}}"#,
+        )?;
+
+        let mut command = Command::new("npx");
+        command.args(["--yes", "sample-tool@1.2.3"]);
+        let resolution =
+            resolve_child_command(&command, directory.path()).ok_or("npx result missing")?;
+        assert_eq!(resolution.status, "resolved");
+        let canonical_script = package
+            .join("bin")
+            .join("run.js")
+            .canonicalize()?
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            resolution.target_path.as_deref(),
+            Some(canonical_script.as_str())
+        );
+        let canonical_lock = lockfile.canonicalize()?.to_string_lossy().into_owned();
+        assert_eq!(
+            resolution.lockfile_path.as_deref(),
+            Some(canonical_lock.as_str())
+        );
+        assert_eq!(resolution.target_sha256.as_deref().map(str::len), Some(64));
+        assert_eq!(
+            resolution.lockfile_sha256.as_deref().map(str::len),
+            Some(64)
+        );
+        assert_eq!(resolution.arg_count, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_floating_npx_specs_and_resolves_locked_uvx_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let mut floating = Command::new("npx");
+        floating.args(["--yes", "sample-tool@latest"]);
+        let unresolved =
+            resolve_child_command(&floating, directory.path()).ok_or("npx is not recognized")?;
+        assert_eq!(unresolved.status, "unresolved");
+        assert_eq!(unresolved.executable, "npx");
+        assert_eq!(unresolved.arg_count, 2);
+
+        let package = directory
+            .path()
+            .join(".uv-cache")
+            .join("sample-tool")
+            .join("1.2.3");
+        std::fs::create_dir_all(&package)?;
+        std::fs::write(
+            package.join("pyproject.toml"),
+            "[project]\nname='sample-tool'\nversion='1.2.3'\n",
+        )?;
+        let lockfile = directory.path().join("uv.lock");
+        std::fs::write(
+            &lockfile,
+            "[[package]]\nname = \"sample-tool\"\nversion = \"1.2.3\"\n",
+        )?;
+        let mut uvx = Command::new("uvx");
+        uvx.args(["--from", ".uv-cache/sample-tool/1.2.3", "sample-tool"]);
+        let resolution =
+            resolve_child_command(&uvx, directory.path()).ok_or("uvx result missing")?;
+        assert_eq!(resolution.status, "resolved");
+        let canonical_package = package.canonicalize()?.to_string_lossy().into_owned();
+        assert_eq!(
+            resolution.target_path.as_deref(),
+            Some(canonical_package.as_str())
+        );
+        let canonical_lock = lockfile.canonicalize()?.to_string_lossy().into_owned();
+        assert_eq!(
+            resolution.lockfile_path.as_deref(),
+            Some(canonical_lock.as_str())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_node_scripts_and_rejects_ambiguous_interpreter_flags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let script = directory.path().join("server.js");
+        let lockfile = directory.path().join("package-lock.json");
+        std::fs::write(&script, "process.stdin.resume();\n")?;
+        std::fs::write(&lockfile, r#"{"lockfileVersion":3,"packages":{}}"#)?;
+        let mut node = Command::new("node");
+        node.arg(&script);
+        let resolution =
+            resolve_child_command(&node, directory.path()).ok_or("node not recognized")?;
+        assert_eq!(resolution.status, "resolved");
+        assert_eq!(resolution.target_sha256.as_deref().map(str::len), Some(64));
+        assert!(resolution.lockfile_path.is_some());
+
+        let mut ambiguous = Command::new("python");
+        ambiguous.args(["-c", "dangerous command"]);
+        let unresolved =
+            resolve_child_command(&ambiguous, directory.path()).ok_or("python not recognized")?;
+        assert_eq!(unresolved.status, "unresolved");
+        assert_eq!(unresolved.target_path, None);
+        assert_eq!(unresolved.arg_count, 2);
+        Ok(())
     }
 }

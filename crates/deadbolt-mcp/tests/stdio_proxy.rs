@@ -10,8 +10,8 @@ use std::{
 use async_trait::async_trait;
 use deadbolt_core::{
     AuditSink, DeadboltError, EnforcementMode, EnvSecretBroker, JsonlHashChainSink, NodeSigner,
-    PolicyEvaluator, QuotaManager, QuotaMode, RegoEvaluator, RequestMutator, SecretBroker,
-    verify_audit_log, verify_audit_logs,
+    PolicyEvaluator, QuotaManager, QuotaMode, RegoEvaluator, RequestMutator, RiskSignalEnvelope,
+    RiskSignalVerifier, SecretBroker, verify_audit_log, verify_audit_logs,
 };
 use ed25519_dalek::SigningKey;
 use secrecy::SecretString;
@@ -409,6 +409,451 @@ async fn initialized_notification_does_not_invalidate_session_token()
     drop(writer);
     task.await??;
     verify_audit_log(&log).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn child_resolution_is_persisted_redacted_and_hash_protected()
+-> Result<(), Box<dyn std::error::Error>> {
+    let python = std::env::split_paths(&std::env::var_os("PATH").ok_or("PATH is missing")?)
+        .flat_map(|directory| {
+            ["python.exe", "python3.exe", "python3", "python"].map(|name| directory.join(name))
+        })
+        .find(|path| path.is_file())
+        .ok_or("a Python interpreter is required for launcher integration tests")?;
+    let directory = tempfile::tempdir()?;
+    tokio::fs::create_dir(directory.path().join("data")).await?;
+    tokio::fs::write(directory.path().join("data").join("safe"), "safe").await?;
+    let script_path = directory.path().join("mcp_child.py");
+    let script = "import sys\nfor line in sys.stdin:\n print(line.rstrip('\\n'), flush=True)\n";
+    tokio::fs::write(&script_path, script).await?;
+    let lockfile_path = directory.path().join("uv.lock");
+    tokio::fs::write(&lockfile_path, "version = 1\n").await?;
+    let audit_path = directory.path().join("resolved-audit.jsonl");
+    let raw_request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "resolved",
+        "method": "tools/call",
+        "params": {"name": "read_file", "arguments": {"path": "data/safe"}}
+    })
+    .to_string();
+    let mut command = Command::new(&python);
+    command
+        .arg(&script_path)
+        .arg("credential=never-persist-this")
+        .current_dir(directory.path());
+    let policy = Arc::new(RegoEvaluator::new(
+        include_str!("../../../policies/default.rego"),
+        EnforcementMode::Enforce,
+    ));
+    let audit: Arc<dyn AuditSink> = Arc::new(JsonlHashChainSink::open(&audit_path).await?);
+    let proxy = deadbolt_mcp::McpStdioProxy::new(
+        command,
+        std::iter::empty::<String>(),
+        Arc::new(EnvSecretBroker::new(["DEADBOLT_TEST_"])?),
+        policy,
+        audit,
+    )
+    .with_allowed_roots(vec![directory.path().to_path_buf()]);
+    let (proxy_input, mut writer) = tokio::io::duplex(8192);
+    let (mut reader, proxy_output) = tokio::io::duplex(8192);
+    let task = tokio::spawn(proxy.run_with_io(proxy_input, proxy_output));
+    writer.write_all(raw_request.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    drop(writer);
+    let mut output = String::new();
+    reader.read_to_string(&mut output).await?;
+    task.await??;
+    assert!(output.contains("resolved"));
+
+    let audit_text = tokio::fs::read_to_string(&audit_path).await?;
+    assert!(!audit_text.contains("credential=never-persist-this"));
+    let entry: Value =
+        serde_json::from_str(audit_text.lines().next().ok_or("missing audit line")?)?;
+    let canonical_script = script_path.canonicalize()?;
+    let canonical_lock = lockfile_path.canonicalize()?;
+    assert_mcp_audit_fields(
+        &entry,
+        ExpectedMcpAudit {
+            decision: "allow",
+            rule_id: "deadbolt.authz.allow",
+            reason: None,
+            tool_name: "read_file",
+            action: "read",
+            resource: "data/safe",
+            raw_context_hash: &raw_hash(raw_request.as_bytes()),
+        },
+    )?;
+    assert_eq!(entry["schema_version"], "0.1.0");
+    assert!(entry["request_id"].as_str().is_some());
+    assert_eq!(entry["actor"], "mcp-client");
+    assert_eq!(entry["protocol"], "mcp");
+    assert_eq!(entry["tool_name"], "read_file");
+    assert_eq!(entry["action"], "read", "{entry}");
+    assert_eq!(entry["resource"], "data/safe");
+    assert_eq!(entry["decision"], "allow");
+    assert_eq!(entry["rule_id"], "deadbolt.authz.allow");
+    assert_eq!(entry["reason"], Value::Null);
+    assert_eq!(entry["raw_context_hash"], raw_hash(raw_request.as_bytes()));
+    assert_eq!(
+        entry["child_target_path"],
+        canonical_script.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        entry["child_target_sha256"],
+        hex::encode(Sha256::digest(script.as_bytes()))
+    );
+    assert_eq!(
+        entry["child_lockfile_path"],
+        canonical_lock.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        entry["child_lockfile_sha256"],
+        hex::encode(Sha256::digest(b"version = 1\n"))
+    );
+    assert_eq!(entry["child_resolution_status"], "resolved");
+    assert_eq!(
+        entry["child_executable"],
+        python
+            .file_name()
+            .ok_or("missing executable name")?
+            .to_string_lossy()
+            .trim_end_matches(".exe")
+            .to_ascii_lowercase()
+    );
+    assert_eq!(entry["child_arg_count"], 2);
+    assert_eq!(entry.get("node_id"), None);
+    verify_audit_logs(std::slice::from_ref(&audit_path)).await?;
+
+    for (field, changed) in [
+        ("child_target_path", json!("tampered-target")),
+        ("child_target_sha256", json!("00".repeat(32))),
+    ] {
+        let tampered_path = directory.path().join(format!("tampered-{field}.jsonl"));
+        let mut tampered = entry.clone();
+        tampered[field] = changed;
+        tokio::fs::write(&tampered_path, format!("{tampered}\n")).await?;
+        assert!(
+            verify_audit_logs(std::slice::from_ref(&tampered_path))
+                .await
+                .is_err()
+        );
+    }
+
+    let shadow_dir = tempfile::tempdir()?;
+    let shadow_script = shadow_dir.path().join("unlocked.py");
+    tokio::fs::write(&shadow_script, script).await?;
+    let shadow_audit_path = shadow_dir.path().join("shadow-audit.jsonl");
+    let mut shadow_command = Command::new(&python);
+    shadow_command
+        .arg(&shadow_script)
+        .arg("secret-in-shadow-arg")
+        .current_dir(shadow_dir.path());
+    let shadow_policy = Arc::new(RegoEvaluator::new(
+        include_str!("../../../policies/default.rego"),
+        EnforcementMode::Shadow,
+    ));
+    let shadow_audit: Arc<dyn AuditSink> =
+        Arc::new(JsonlHashChainSink::open(&shadow_audit_path).await?);
+    let shadow_proxy = deadbolt_mcp::McpStdioProxy::new(
+        shadow_command,
+        std::iter::empty::<String>(),
+        Arc::new(EnvSecretBroker::new(["DEADBOLT_TEST_"])?),
+        shadow_policy,
+        shadow_audit,
+    )
+    .with_allowed_roots(vec![shadow_dir.path().to_path_buf()]);
+    let (shadow_input, mut shadow_writer) = tokio::io::duplex(8192);
+    let (mut shadow_reader, shadow_output) = tokio::io::duplex(8192);
+    let shadow_task = tokio::spawn(shadow_proxy.run_with_io(shadow_input, shadow_output));
+    shadow_writer.write_all(raw_request.as_bytes()).await?;
+    shadow_writer.write_all(b"\n").await?;
+    drop(shadow_writer);
+    let mut shadow_response = String::new();
+    shadow_reader.read_to_string(&mut shadow_response).await?;
+    shadow_task.await??;
+    let shadow_text = tokio::fs::read_to_string(&shadow_audit_path).await?;
+    assert!(!shadow_text.contains("secret-in-shadow-arg"));
+    let shadow_entry: Value = serde_json::from_str(
+        shadow_text
+            .lines()
+            .next()
+            .ok_or("missing shadow audit line")?,
+    )?;
+    assert_eq!(shadow_entry["child_resolution_status"], "unresolved");
+    assert_eq!(
+        shadow_entry["child_executable"],
+        python
+            .file_name()
+            .ok_or("missing executable name")?
+            .to_string_lossy()
+            .trim_end_matches(".exe")
+            .to_ascii_lowercase()
+    );
+    assert_eq!(shadow_entry["child_arg_count"], 2);
+    assert_eq!(shadow_entry.get("child_target_path"), None);
+    assert_eq!(shadow_entry.get("child_target_sha256"), None);
+    verify_audit_logs(std::slice::from_ref(&shadow_audit_path)).await?;
+
+    let missing_lock_dir = tempfile::tempdir()?;
+    let marker_path = missing_lock_dir.path().join("child-was-run");
+    let missing_lock_script = missing_lock_dir.path().join("missing-lock.py");
+    tokio::fs::write(
+        &missing_lock_script,
+        format!(
+            "from pathlib import Path\nPath({:?}).write_text('ran')\n",
+            marker_path
+        ),
+    )
+    .await?;
+    let missing_lock_audit =
+        Arc::new(JsonlHashChainSink::open(missing_lock_dir.path().join("audit.jsonl")).await?);
+    let mut missing_lock_command = Command::new(&python);
+    missing_lock_command
+        .arg(&missing_lock_script)
+        .current_dir(missing_lock_dir.path());
+    let missing_lock_proxy = deadbolt_mcp::McpStdioProxy::new(
+        missing_lock_command,
+        std::iter::empty::<String>(),
+        Arc::new(EnvSecretBroker::new(["DEADBOLT_TEST_"])?),
+        Arc::new(RegoEvaluator::new(
+            include_str!("../../../policies/default.rego"),
+            EnforcementMode::Enforce,
+        )),
+        missing_lock_audit,
+    );
+    assert!(
+        missing_lock_proxy
+            .run_with_io(tokio::io::empty(), tokio::io::sink())
+            .await
+            .is_err()
+    );
+    assert!(!marker_path.exists());
+
+    let enforce_dir = tempfile::tempdir()?;
+    let enforce_audit_path = enforce_dir.path().join("floating-audit.jsonl");
+    let mut floating_command = Command::new("npx");
+    floating_command
+        .args(["--yes", "untrusted-package@latest"])
+        .current_dir(enforce_dir.path());
+    let enforce_policy = Arc::new(RegoEvaluator::new(
+        include_str!("../../../policies/default.rego"),
+        EnforcementMode::Enforce,
+    ));
+    let enforce_audit: Arc<dyn AuditSink> =
+        Arc::new(JsonlHashChainSink::open(&enforce_audit_path).await?);
+    let enforce_proxy = deadbolt_mcp::McpStdioProxy::new(
+        floating_command,
+        std::iter::empty::<String>(),
+        Arc::new(EnvSecretBroker::new(["DEADBOLT_TEST_"])?),
+        enforce_policy,
+        enforce_audit,
+    );
+    let result = enforce_proxy
+        .run_with_io(tokio::io::empty(), tokio::io::sink())
+        .await;
+    assert!(result.is_err());
+    let rejection = result
+        .err()
+        .ok_or("floating package was not rejected")?
+        .to_string();
+    assert!(rejection.contains("could not resolve MCP child target"));
+    Ok(())
+}
+
+fn signed_mcp_request(
+    key: &SigningKey,
+    nonce: Uuid,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    signals: std::collections::BTreeMap<String, Value>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut envelope = RiskSignalEnvelope {
+        key_id: "gateway".to_owned(),
+        request_digest: String::new(),
+        expires_at,
+        nonce,
+        signals,
+        signature: String::new(),
+    };
+    let mut frame = json!({
+        "jsonrpc": "2.0",
+        "id": nonce.to_string(),
+        "method": "tools/call",
+        "params": {
+            "name": "read_file",
+            "arguments": {"path": "data/safe"},
+            "_meta": {"deadbolt_risk_signals": envelope}
+        }
+    });
+    let unsigned_envelope = frame
+        .pointer_mut("/params/_meta/deadbolt_risk_signals")
+        .and_then(Value::as_object_mut)
+        .ok_or("risk envelope missing")?;
+    unsigned_envelope.remove("signature");
+    unsigned_envelope.remove("request_digest");
+    let digest = hex::encode(Sha256::digest(serde_json::to_vec(&frame)?));
+    envelope.request_digest = digest;
+    envelope.sign(key)?;
+    frame["params"]["_meta"]["deadbolt_risk_signals"] = serde_json::to_value(envelope)?;
+    Ok(serde_json::to_string(&frame)?)
+}
+
+async fn run_mcp_risk_case(
+    directory: &Path,
+    audit: Arc<dyn AuditSink>,
+    verifier: Arc<RiskSignalVerifier>,
+    request: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut command =
+        mock_child(&directory.join(format!("child-{}.jsonl", Uuid::new_v4()))).await?;
+    command.current_dir(directory);
+    let policy = Arc::new(RegoEvaluator::new(
+        "package deadbolt.authz\nimport rego.v1\nallow if input.risk_signals.allow == true\nallow_with_credentials := {}\n",
+        EnforcementMode::Enforce,
+    ));
+    let proxy = deadbolt_mcp::McpStdioProxy::new(
+        command,
+        std::iter::empty::<String>(),
+        Arc::new(EnvSecretBroker::new(["DEADBOLT_TEST_"])?),
+        policy,
+        audit,
+    )
+    .with_allowed_roots(vec![directory.to_path_buf()])
+    .with_risk_signal_verifier(verifier, true);
+    let (proxy_input, mut writer) = tokio::io::duplex(8192);
+    let (mut reader, proxy_output) = tokio::io::duplex(8192);
+    let task = tokio::spawn(proxy.run_with_io(proxy_input, proxy_output));
+    writer.write_all(request.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    drop(writer);
+    let mut output = String::new();
+    reader.read_to_string(&mut output).await?;
+    task.await??;
+    Ok(output)
+}
+
+#[tokio::test]
+async fn verifies_mcp_risk_signals_before_rego_and_rejects_replay_on_disk()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeMap;
+
+    use chrono::{Duration, Utc};
+
+    let directory = tempfile::tempdir()?;
+    tokio::fs::create_dir(directory.path().join("data")).await?;
+    tokio::fs::write(directory.path().join("data").join("safe"), "safe").await?;
+    let audit_path = directory.path().join("risk-audit.jsonl");
+    let audit: Arc<dyn AuditSink> = Arc::new(JsonlHashChainSink::open(&audit_path).await?);
+    let key = SigningKey::from_bytes(&[77; 32]);
+    let verifier = Arc::new(RiskSignalVerifier::new(
+        [("gateway".to_owned(), key.verifying_key())].into(),
+        None,
+    )?);
+    let nonce = Uuid::new_v4();
+    let valid_request = signed_mcp_request(
+        &key,
+        nonce,
+        Utc::now() + Duration::seconds(30),
+        BTreeMap::from([("allow".to_owned(), json!(true))]),
+    )?;
+    let valid_output = run_mcp_risk_case(
+        directory.path(),
+        audit.clone(),
+        verifier.clone(),
+        &valid_request,
+    )
+    .await?;
+    assert!(!valid_output.contains("risk_signal_verification"));
+
+    let replay_output = run_mcp_risk_case(
+        directory.path(),
+        audit.clone(),
+        verifier.clone(),
+        &valid_request,
+    )
+    .await?;
+    assert!(replay_output.contains("risk_signal_verification"));
+
+    let unsigned = json!({
+        "jsonrpc": "2.0",
+        "id": "unsigned",
+        "method": "tools/call",
+        "params": {"name": "read_file", "arguments": {"path": "data/safe"}}
+    })
+    .to_string();
+    let unsigned_output =
+        run_mcp_risk_case(directory.path(), audit.clone(), verifier.clone(), &unsigned).await?;
+    assert!(unsigned_output.contains("risk_signal_verification"));
+
+    let malformed = json!({
+        "jsonrpc": "2.0",
+        "id": "malformed",
+        "method": "tools/call",
+        "params": {
+            "name": "read_file",
+            "arguments": {"path": "data/safe"},
+            "_meta": {"deadbolt_risk_signals": "not-an-envelope"}
+        }
+    })
+    .to_string();
+    assert!(
+        run_mcp_risk_case(
+            directory.path(),
+            audit.clone(),
+            verifier.clone(),
+            &malformed
+        )
+        .await?
+        .contains("risk_signal_verification")
+    );
+
+    let expired = signed_mcp_request(
+        &key,
+        Uuid::new_v4(),
+        Utc::now() - Duration::seconds(120),
+        BTreeMap::from([("allow".to_owned(), json!(true))]),
+    )?;
+    assert!(
+        run_mcp_risk_case(directory.path(), audit.clone(), verifier.clone(), &expired)
+            .await?
+            .contains("risk_signal_verification")
+    );
+
+    let mut tampered: Value = serde_json::from_str(&signed_mcp_request(
+        &key,
+        Uuid::new_v4(),
+        Utc::now() + Duration::seconds(30),
+        BTreeMap::from([("allow".to_owned(), json!(true))]),
+    )?)?;
+    tampered["params"]["_meta"]["deadbolt_risk_signals"]["signals"]["allow"] = json!(false);
+    assert!(
+        run_mcp_risk_case(
+            directory.path(),
+            audit.clone(),
+            verifier.clone(),
+            &tampered.to_string()
+        )
+        .await?
+        .contains("risk_signal_verification")
+    );
+
+    drop(audit);
+    verify_audit_logs(std::slice::from_ref(&audit_path)).await?;
+    let entries: Vec<Value> = tokio::fs::read_to_string(&audit_path)
+        .await?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(entries.len(), 6);
+    assert_eq!(entries[0]["decision"], "allow", "{entries:?}");
+    assert_eq!(entries[0]["risk_signal_status"], "verified");
+    assert_eq!(entries[0]["risk_signal_key_id"], "gateway");
+    assert!(entries[0]["risk_signal_digest"].as_str().is_some());
+    for rejected in &entries[1..] {
+        assert_eq!(rejected["decision"], "deny");
+        assert_eq!(rejected["rule_id"], "risk_signal_verification");
+        assert_eq!(rejected["risk_signal_status"], "rejected");
+    }
     Ok(())
 }
 

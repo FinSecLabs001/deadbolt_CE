@@ -135,6 +135,8 @@ async fn execute(cli: Cli) -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
             wrapped_command,
         } => {
             let config = AppConfig::load(&config_path)?;
+            let risk_verifier = config.risk_signal_verifier()?;
+            let risk_signals_required = config.risk_signals_required();
             let quota = QuotaManager::open_default(QuotaMode::Community)?;
             let node_signer = config.node_signer(&quota)?;
             let policy_source = std::fs::read_to_string(&config.policy_path)?;
@@ -153,7 +155,7 @@ async fn execute(cli: Cli) -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
                 .ok_or("wrap-mcp requires a command after `--`")?;
             let mut child_command = Command::new(executable);
             child_command.args(command_parts);
-            McpStdioProxy::new(
+            let mut proxy = McpStdioProxy::new(
                 child_command,
                 config.mcp_secret_names,
                 secret_broker,
@@ -163,15 +165,19 @@ async fn execute(cli: Cli) -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
             .with_shadow_value_allowlist(config.shadow_value_allowlist)
             .with_allowed_roots(config.allowed_roots)
             .with_quota(quota)
-            .with_node_signer(node_signer)
-            .run()
-            .await?;
+            .with_node_signer(node_signer);
+            if let Some(verifier) = risk_verifier {
+                proxy = proxy.with_risk_signal_verifier(verifier, risk_signals_required);
+            }
+            proxy.run().await?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::ProxyHttp {
             config: config_path,
         } => {
             let config = AppConfig::load(&config_path)?;
+            let risk_verifier = config.risk_signal_verifier()?;
+            let risk_signals_required = config.risk_signals_required();
             let quota = QuotaManager::open_default(QuotaMode::Community)?;
             let node_signer = config.node_signer(&quota)?;
             let proxy_config = config.http_proxy_config()?;
@@ -184,10 +190,13 @@ async fn execute(cli: Cli) -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
                 Arc::new(JsonlHashChainSink::open(&config.audit_log_path).await?);
             let secret_broker: Arc<dyn SecretBroker> =
                 Arc::new(EnvSecretBroker::new(config.allowed_env_prefixes)?);
-            let proxy = HttpReverseProxy::new(proxy_config, policy, audit_sink, secret_broker)?
+            let mut proxy = HttpReverseProxy::new(proxy_config, policy, audit_sink, secret_broker)?
                 .with_quota(quota)
                 .with_node_signer(node_signer)
                 .with_shadow_value_allowlist(config.shadow_value_allowlist);
+            if let Some(verifier) = risk_verifier {
+                proxy = proxy.with_risk_signal_verifier(verifier, risk_signals_required);
+            }
 
             tracing::info!("starting HTTP reverse proxy");
             proxy.serve_with_shutdown(shutdown_signal()).await?;

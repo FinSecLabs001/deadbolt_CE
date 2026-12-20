@@ -133,6 +133,7 @@ impl PolicyEvaluator for RegoEvaluator {
             "resource": intent.resource,
             "parameters": intent.parameters,
             "raw_context_hash": intent.raw_context_hash,
+            "risk_signals": intent.risk_signals,
         })));
 
         let decision = match engine.eval_query("data.deadbolt.authz.allow".to_owned(), false) {
@@ -222,6 +223,17 @@ mod tests {
             resource: resource.to_owned(),
             parameters: Value::Null,
             raw_context_hash: String::new(),
+            risk_signals: None,
+            risk_signal_status: None,
+            risk_signal_key_id: None,
+            risk_signal_digest: None,
+            child_target_path: None,
+            child_target_sha256: None,
+            child_lockfile_path: None,
+            child_lockfile_sha256: None,
+            child_resolution_status: None,
+            child_executable: None,
+            child_arg_count: None,
         }
     }
 

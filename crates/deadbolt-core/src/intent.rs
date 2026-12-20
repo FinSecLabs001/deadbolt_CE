@@ -18,6 +18,28 @@ pub struct CanonicalIntent {
     pub resource: String,
     pub parameters: Value,
     pub raw_context_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_signals: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_signal_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_signal_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_signal_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_target_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_target_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_lockfile_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_lockfile_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_resolution_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_arg_count: Option<u64>,
 }
 
 impl CanonicalIntent {
@@ -164,6 +186,17 @@ mod tests {
             resource: resource.to_owned(),
             parameters,
             raw_context_hash: String::new(),
+            risk_signals: None,
+            risk_signal_status: None,
+            risk_signal_key_id: None,
+            risk_signal_digest: None,
+            child_target_path: None,
+            child_target_sha256: None,
+            child_lockfile_path: None,
+            child_lockfile_sha256: None,
+            child_resolution_status: None,
+            child_executable: None,
+            child_arg_count: None,
         }
     }
 
