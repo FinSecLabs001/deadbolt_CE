@@ -1,9 +1,10 @@
 mod config;
 
-use std::{error::Error, ffi::OsString, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{error::Error, ffi::OsString, io::Write, path::PathBuf, process::ExitCode, sync::Arc};
 
 use clap::{Parser, Subcommand};
 use config::{AppConfig, ConfigEnforcementMode};
+use deadbolt_core::discovery::{ScanPaths, draft_policy, scan, sign_inventory, verify_inventory};
 use deadbolt_core::{
     AuditSink, EnforcementMode, EnvSecretBroker, JsonlHashChainSink, PolicyEvaluator, QuotaManager,
     QuotaMode, RegoEvaluator, SecretBroker, verify_audit_logs,
@@ -58,6 +59,26 @@ enum Commands {
         file: Option<PathBuf>,
         #[arg(required_unless_present = "file", num_args = 1..)]
         files: Vec<PathBuf>,
+    },
+    /// Discover locally visible AI clients without network access or changes to discovered processes.
+    Scan {
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        sign_config: Option<PathBuf>,
+        /// Write an unapplied deny-by-default draft policy.
+        #[arg(long)]
+        draft_policy: Option<PathBuf>,
+        /// Read process metadata from an alternate procfs root.
+        #[arg(long)]
+        proc_root: Option<PathBuf>,
+    },
+    /// Verify a signed scan using an independently trusted Ed25519 public key (hex).
+    VerifyScan {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        public_key: String,
     },
 }
 
@@ -187,7 +208,61 @@ async fn execute(cli: Cli) -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
                 }
             }
         }
+        Commands::Scan {
+            out,
+            sign_config,
+            draft_policy: draft_path,
+            proc_root,
+        } => {
+            if out.is_some() && out == draft_path {
+                return Err("inventory and draft policy output paths must differ".into());
+            }
+            let mut paths = ScanPaths::from_environment()?;
+            if let Some(proc_root) = proc_root {
+                paths.proc_root = proc_root;
+            }
+            let inventory = scan(&paths)?;
+            let draft = draft_path
+                .as_ref()
+                .map(|_| draft_policy(&inventory))
+                .transpose()?;
+            if let Some(draft) = &draft {
+                deadbolt_compiler::compile_yaml(draft)?;
+            }
+            let inventory = if let Some(config) = sign_config {
+                let signer = config::load_inventory_signer(&config)?;
+                sign_inventory(&inventory, &signer)?
+            } else {
+                inventory
+            };
+            if let Some(path) = out {
+                write_new(&path, &inventory)?;
+            } else {
+                std::io::stdout().lock().write_all(&inventory)?;
+            }
+            if let (Some(path), Some(draft)) = (draft_path, draft) {
+                write_new(&path, draft.as_bytes())?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::VerifyScan { file, public_key } => {
+            let key: [u8; 32] = hex::decode(public_key)?
+                .try_into()
+                .map_err(|_| "public key must be 32 bytes")?;
+            let key = ed25519_dalek::VerifyingKey::from_bytes(&key)?;
+            let node_id = verify_inventory(&std::fs::read(file)?, &key)?;
+            println!("verified inventory signed by {node_id}");
+            Ok(ExitCode::SUCCESS)
+        }
     }
+}
+
+fn write_new(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(contents)
 }
 
 fn enforcement_mode(mode: ConfigEnforcementMode) -> EnforcementMode {

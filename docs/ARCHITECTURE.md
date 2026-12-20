@@ -15,8 +15,8 @@ declarations or package feature sections. Workspace Clippy denies
 
 | Crate / manifest | Source inventory | Responsibility and entry points |
 |---|---|---|
-| `deadbolt` (`cli/Cargo.toml`) | `cli/src/main.rs`, `cli/src/config.rs`, `cli/tests/audit_pipeline.rs` | Binary entry point `main` (`cli/src/main.rs:76`); private Clap commands are declared at `:22-73`. Config loading and conversion live in `config.rs`; the integration test exercises CLI compilation, proxying, and on-disk verification. |
-| `deadbolt-core` (`crates/deadbolt-core/Cargo.toml`) | `src/audit.rs`, `broker.rs`, `control.rs`, `error.rs`, `file_paths.rs`, `intent.rs`, `lib.rs`, `lineage.rs`, `policy.rs`, `proxy.rs`, `quota.rs`, `telemetry.rs` | Shared policy evaluation, canonical intent, mutation, path validation, quota, secret brokering, lineage, and audit. `telemetry` is private; other modules are public from `lib.rs:1-10,12`. |
+| `deadbolt` (`cli/Cargo.toml`) | `cli/src/main.rs`, `cli/src/config.rs`, `cli/tests/audit_pipeline.rs`, `cli/tests/scan.rs`, `cli/tests/release_workflow.rs` | CLI, read-only inventory, audit verification, and disk-backed integration tests. |
+| `deadbolt-core` (`crates/deadbolt-core/Cargo.toml`) | `src/audit.rs`, `broker.rs`, `control.rs`, `discovery.rs`, `error.rs`, `file_paths.rs`, `intent.rs`, `lib.rs`, `lineage.rs`, `policy.rs`, `proxy.rs`, `quota.rs`, `telemetry.rs` | Shared discovery, policy evaluation, canonical intent, mutation, path validation, quota, secret brokering, lineage, and audit. `telemetry` is private; discovery is public. |
 | `deadbolt-compiler` (`crates/deadbolt-compiler/Cargo.toml`) | `src/lib.rs` | YAML AgentPolicy schema and `compile_yaml`, which emits validated Rego. |
 | `deadbolt-mcp` (`crates/deadbolt-mcp/Cargo.toml`) | `src/lib.rs`, `src/protocol.rs`, `src/proxy.rs`; `tests/stdio_proxy.rs` | MCP JSON-RPC protocol types and the stdio proxy. Public proxy entry points include `McpStdioProxy::run` and `run_with_io`. |
 | `deadbolt-http` (`crates/deadbolt-http/Cargo.toml`) | `src/lib.rs`, `src/proxy.rs`; `tests/reverse_proxy.rs` | Axum HTTP reverse proxy and its configuration. Public entry points include `HttpReverseProxy::router`, `serve`, and `serve_with_shutdown`. |
@@ -29,7 +29,7 @@ Dependency roles from the manifests:
 | `deadbolt-compiler` | hex, regex, regorus, serde, serde_json, serde_yaml, sha2, thiserror |
 | `deadbolt-mcp` | async-trait, chrono, deadbolt-core (path), hex, serde, serde_json, secrecy, sha2, tokio, uuid, zeroize; dev: ed25519-dalek, http, tempfile |
 | `deadbolt-http` | async-trait, axum, chrono, deadbolt-core (path), futures-util, hex, hyper, reqwest, secrecy, serde_json, sha2, tokio, tower, tracing, uuid; dev: ed25519-dalek, tempfile |
-| `deadbolt` | clap, deadbolt-core/compiler/http/mcp (paths), ed25519-dalek, figment, hex, rand_core, reqwest, serde, thiserror, tokio, tracing, tracing-subscriber, uuid; dev: async-trait, axum, chrono, secrecy, serde_json, sha2, tempfile, tower |
+| `deadbolt` | clap, deadbolt-core/compiler/http/mcp (paths), ed25519-dalek, figment, hex, rand_core, reqwest, serde, thiserror, tokio, tracing, tracing-subscriber, uuid; dev: async-trait, axum, chrono, secrecy, serde_json, serde_yaml, sha2, tempfile, tower |
 
 ## Public modules, types, and entry points
 
@@ -50,10 +50,11 @@ Dependency roles from the manifests:
 | `audit` | `AuditEntry` (22), `AuditSink` (66), `JsonlHashChainSink` (76); `open` (179), `record_hashed` (244), `verify_audit_log` (401), `verify_audit_logs` (411). |
 | `broker` | `SecretBroker` (7), `EnvSecretBroker` (12), `EnvSecretBroker::new` (17). |
 | `control` | `SignedBundle` (8), `ControlPlaneClient` (14), `LocalStandaloneClient` (19), `Ed25519BundleVerifier` (29); constructors / verification at 34, 38. |
+| `discovery` | `ScanPaths` (21), `scan` (47), `sign_inventory` (445), `draft_policy` (468), `verify_inventory` (492). |
 | `error` | `DeadboltError` (4), `is_fail_closed` (38). |
 | `file_paths` | `FilePathGuard` (7), `new` (13), `validate_arguments` (26). |
 | `intent` | `CanonicalIntent` (10), `shadow_telemetry` (25), `shadow_telemetry_with_allowlist` (30), `canonicalize` (45). |
-| `lineage` | `NodeSigner` (19), `LineageSession` (25), `SessionHandoffToken` (172), `HandoffVerifier` (224); methods at 33, 59, 63, 67, 107, 129, 201, 232, 260. |
+| `lineage` | `NodeSigner` (19), including read-only `for_inventory` and `sign_inventory` (60, 80); session handoff and lineage operations remain separate. |
 | `policy` | `EnforcementMode` (17), `PolicyDecision` (23), `PolicyEvaluator` (49), `RegoEvaluator` (67); `metadata` (31), `new` (73). |
 | `proxy` | `HttpMutationContext` (7), `RequestMutator` (18), `NoopRequestMutator` (53). |
 | `quota` | `QuotaMode` (24), `QuotaManager` (29), `QuotaSession` (304); methods at 61, 65, 98, 110, 131, 157, 164, 310. |
@@ -66,7 +67,7 @@ Dependency roles from the manifests:
 | `deadbolt-compiler` | In `crates/deadbolt-compiler/src/lib.rs`: `CompilerError` (12); `AgentPolicy` (33), `ApiVersion` (43), `AgentPolicyKind` (50), `PolicyMetadata` (56), `PolicySpec` (63), `DefaultAction` (73), `ToolPolicy` (79), `Protocol` (90), `HttpRules` (97), `ArgumentConstraint` (107); `compile_yaml` (124). |
 | `deadbolt-mcp` | `crates/deadbolt-mcp/src/lib.rs:1-8` exposes `protocol`, `proxy`, and re-exports protocol types plus `McpStdioProxy`. `protocol.rs`: `JsonRpcRequest` (6), `JsonRpcResponse` (17), `JsonRpcError` (28), `ToolsCallParams` (37), `ResourceReadParams` (47), `McpOperation` (52); `validate` (60), `operation` (75), `JsonRpcResponse::error` (107). `proxy.rs`: `McpStdioProxy` (87); `new` (104), builders at 131, 138, 143, 148, 153, 158, 164; `run` (173), `run_with_io` (178). |
 | `deadbolt-http` | `crates/deadbolt-http/src/lib.rs:1-3` exposes `proxy` and re-exports `SecretHeaderMapping`, `HttpProxyConfig`, `HttpReverseProxy`. `proxy.rs`: types at 33, 70, 116; `SecretHeaderMapping::new` (40); `HttpReverseProxy::new` (140), builders at 159, 164, 169, 174; `router` (179), `serve` (193), `serve_with_shutdown` (197). |
-| CLI `deadbolt` | Binary `main` at `cli/src/main.rs:76`; command schema is private (`:22-73`). Config types `ConfigError` (cli/src/config.rs:23), `ConfigEnforcementMode` (32), `AppConfig` (52), `NodeIdentityConfig` (78), `HttpProxySettings` (101); `node_signer` (112), `load` (175), `http_proxy_config` (216). |
+| CLI `deadbolt` | Binary `main` at `cli/src/main.rs:97`; command schema is private (`:38-93`). Config types `ConfigError` (cli/src/config.rs:23), `ConfigEnforcementMode` (32), `AppConfig` (52), `NodeIdentityConfig` (78), `HttpProxySettings` (101); inventory signer (117), `node_signer` (139), `load` (202), `http_proxy_config` (243). |
 
 ## Latest merged change: policy rule IDs in the audit chain
 
@@ -78,7 +79,7 @@ both proxy decision paths:
 | Changed file | Change and current source locations |
 |---|---|
 | `crates/deadbolt-core/src/audit.rs` | Optional `AuditEntry.rule_id`, `schema_version`, `reason`, and `raw_context_hash` are declared at `:34-40`; the corresponding `AuditLogLine` fields are at `:117-123` and `HashMaterial` fields at `:163-169`. The writer copies them at `:357-383`; the verifier validates versions at `:605-612,663-667` and reconstructs hash material at `:717-745`. Missing optional fields remain omitted for legacy unversioned `v0.1.0` records. |
-| `crates/deadbolt-core/src/lineage.rs` | Lifecycle audit entries set `schema_version` to `"0.1.0"` and initialize `reason` and `raw_context_hash` to `None` at `:148-161`; lifecycle events are not policy decisions or intent records. |
+| `crates/deadbolt-core/src/lineage.rs` | Lifecycle audit entries set `schema_version` to `"0.1.0"` and initialize `reason` and `raw_context_hash` to `None` at `:172-185`; lifecycle events are not policy decisions or intent records. |
 | `crates/deadbolt-http/src/proxy.rs` | Policy allow, deny, and shadow-deny branches pass rule IDs and policy reasons at `:438-475`; `record_audit_entry` stores schema version and intent digest at `:885-922`. Post-policy and streamed-response failures use constant safe categories at `:693-757,865-883`. |
 | `crates/deadbolt-http/tests/reverse_proxy.rs` | Proxy tests read closed audit files, assert all security and lineage fields for allow/deny/shadow-deny, malformed headers, post-policy failures, and custom mutation, then run production verification. |
 | `crates/deadbolt-mcp/src/proxy.rs` | Allow/shadow-deny and policy-deny branches pass decision data at `:734-762`; `audit_entry` stores schema version, sanitized reason, and intent digest at `:839-870`. Lifecycle and ordinary non-policy events omit the reason. |
@@ -100,19 +101,21 @@ bodies, or raw headers.
 
 ## CLI commands and policy compilation
 
-`cli/src/main.rs:76-103` dispatches the private CLI commands:
+`cli/src/main.rs:122-258` dispatches the private CLI commands:
 
 | Command | Runtime behavior |
 |---|---|
-| `policy compile --in <path> --out <path>` | Reads YAML, calls `deadbolt_compiler::compile_yaml`, writes generated Rego (`main.rs:35-66,101-112`). |
-| `wrap-mcp --config <path> <command...>` | Loads config, policy text, evaluator, audit sink, quota, signer, and secret broker; configures and runs `McpStdioProxy` (`main.rs:113-143`). |
-| `proxy-http --config <path>` | Builds corresponding HTTP dependencies and runs `HttpReverseProxy` (`main.rs:144-164`). |
-| `verify-audit [files...]` / legacy `--file` | Calls `verify_audit_logs` (`main.rs:165-188`). |
-| `--license` | Prints `NOTICE`; missing command is an error (`main.rs:76-103`). |
+| `policy compile --in <path> --out <path>` | Reads YAML, calls `deadbolt_compiler::compile_yaml`, writes generated Rego (`main.rs:124-132`). |
+| `wrap-mcp --config <path> <command...>` | Loads config, policy text, evaluator, audit sink, quota, signer, and secret broker; configures and runs `McpStdioProxy` (`main.rs:133-170`). |
+| `proxy-http --config <path>` | Builds corresponding HTTP dependencies and runs `HttpReverseProxy` (`main.rs:171-195`). |
+| `verify-audit [files...]` / legacy `--file` | Calls `verify_audit_logs` (`main.rs:196-210`). |
+| `scan [--out <path>] [--sign-config <path>] [--draft-policy <path>] [--proc-root <path>]` | Read-only local inventory; writes JSONL to stdout unless an output file is requested. Drafts are never applied. |
+| `verify-scan --file <path> --public-key <hex>` | Verifies the complete signed inventory against a separately trusted Ed25519 public key. |
+| `--license` | Prints `NOTICE`; missing command is an error (`main.rs:97-123`). |
 
 Standalone Community Edition configuration rejects any set `control_plane_url`
 with a `ConfigError`; it is not silently accepted as a telemetry/control-plane
-integration (`cli/src/config.rs:247-252`).
+integration (`cli/src/config.rs:274-280`).
 
 Compilation (`crates/deadbolt-compiler/src/lib.rs`) accepts a leading UTF-8
 BOM, rejects selected commercial-only fields, deserializes with unknown-field
@@ -131,8 +134,97 @@ MCP tool actions are normalized to their first component separated by `_`, `-`,
 `.` or `:`; HTTP methods are lowercased (`:311-317`).
 
 Proxy startup does not compile YAML: both proxy commands read the configured
-policy file as text and create a `RegoEvaluator` (`cli/src/main.rs:119-123,
-151-155`). The YAML compiler is a separate CLI operation.
+policy file as text and create a `RegoEvaluator` (`cli/src/main.rs:140-144,
+178-182`). The YAML compiler is a separate CLI operation.
+
+## Read-only discovery
+
+```mermaid
+flowchart LR
+    C["Local MCP config files"] --> S["Read-only scanner"]
+    P["Accessible procfs process names and socket tables"] --> S
+    S --> I["Sorted, redacted JSONL inventory and visibility warnings"]
+    I --> D["Optional deny-by-default draft policy"]
+    I --> N["Optional NodeSigner signature record"]
+    N --> V["verify-scan with separately trusted public key"]
+```
+
+`discovery.rs:47-146` reads Claude Desktop, Cursor, and VS Code user/workspace
+MCP configurations; JSONC comments and trailing commas are accepted. It records
+hashed server names, transport and counts, never configuration values, command
+arguments, environment names/values, URLs, or raw socket addresses
+(`:148-287`). On Linux, accessible `/proc` process names identify a small set
+of likely AI clients, and matching open socket inodes are compared against
+local TCP and Unix socket tables (`:289-426`). Process classifications are
+explicitly inferred; socket association is not proof of provider or outbound
+direction. Inaccessible sources, process races, absent procfs, and the lack of
+system-wide privileged/BPF visibility are represented as statuses or
+`partial_visibility` warnings. No process is launched or signaled, no network
+request is made, and no discovered input is modified. `--proc-root` may point
+to a read-only procfs snapshot.
+
+The scanner emits sorted canonical JSONL records. A signing config supplies an
+explicit `[node]` `node_id` and `signing_key_hex`; loading it creates neither
+quota nor audit files (`cli/src/config.rs:117-136`). Protect that configuration
+as private key material. The signer appends an
+identity record, signs the exact preceding inventory bytes including that
+identity, and appends the signature record (`discovery.rs:445-466`). Verification
+requires an independently trusted public key; the embedded key alone is not a
+trust anchor (`:492-548`). Output and draft files must not already exist. For
+example:
+
+```text
+deadbolt scan --out inventory.jsonl --sign-config node.toml --draft-policy draft.yaml
+deadbolt verify-scan --file inventory.jsonl --public-key <trusted-public-key-hex>
+```
+
+The draft contains only an inventory digest/count and a deny-by-default empty
+policy; it is compiled for validation but never applied or used to start a
+process. Discovery inventories are separate from audit JSONL chains.
+
+## Release provenance
+
+The release workflow pins the Rust toolchain, uses `cargo build --locked`, and
+sets `SOURCE_DATE_EPOCH` from the checked-out commit
+(`.github/workflows/release.yml:39-58,133-136`). Archive entries, permissions,
+ordering, and timestamps are normalized by
+`.github/scripts/release_assets.py:61-95`. The final payloads (archives,
+standalone binaries, SBOM, LICENSE, and NOTICE) are sorted and hashed in
+`SHA256SUMS.txt`; the manifest excludes itself and its provenance files to
+avoid circular checksums (`release_assets.py:19-58`).
+
+Before any GitHub Release or R2 upload, the publish job signs every payload and
+the checksum manifest with GitHub Actions OIDC and Sigstore Cosign, produces
+`.sig`, `.pem`, and `.sigstore.json` files, and immediately verifies each
+signature, certificate, bundle, issuer, and exact workflow identity
+(`release.yml:148-209`). Verification uses Sigstore Fulcio trust roots and the
+Rekor transparency log; the `.pem` supplied beside an artifact is not a trust
+root. The workflow fails before upload on missing or invalid provenance.
+The host runner images and system linkers are not hermetically pinned, so
+byte-for-byte binary reproducibility across different runner images is not
+guaranteed even though dependencies, Rust version, and archive metadata are
+fixed.
+
+From a release directory, verify the manifest signature with a regex pinned to
+the actual repository, workflow, and release tag, then verify checksums:
+
+```sh
+identity='^https://github\.com/FinSecLabs001/deadbolt_CE/\.github/workflows/release\.yml@refs/tags/v0\.1\.0$'
+cosign verify-blob --signature SHA256SUMS.txt.sig --certificate SHA256SUMS.txt.pem \
+  --bundle SHA256SUMS.txt.sigstore.json --certificate-identity-regexp "$identity" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS.txt
+sha256sum --check SHA256SUMS.txt
+```
+
+Replace `v0\.1\.0` with the escaped actual tag. Verify each artifact's
+signature and matching certificate/bundle using the same identity and issuer:
+
+```sh
+artifact=deadbolt-ce-v0.1.0-linux-x86_64.tar.gz
+cosign verify-blob --signature "$artifact.sig" --certificate "$artifact.pem" \
+  --bundle "$artifact.sigstore.json" --certificate-identity-regexp "$identity" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$artifact"
+```
 
 ## End-to-end data flow
 
@@ -435,18 +527,18 @@ and `PolicyMetadata` declarations are at `:45-62`.
 | `AuditEntry.resource` | Both audit builders | Persisted and hashed. | `WIRED` |
 | `AuditEntry.decision` | Both audit builders; MCP denial path records the stable category `"deny"` (`mcp/proxy.rs:765-785`) | Persisted and hashed through `audit.rs:105-189,357-383,717-745`. | `WIRED`; rule ID is a separate field |
 | `AuditEntry.shadow_telemetry` | Only in shadow mode: MCP `mcp/proxy.rs:859-861`; HTTP `http/proxy.rs:917-922`; generated by `core/src/intent.rs:25-42` | Persisted and hashed at `audit.rs:105-189,357-383,717-745`. | `WIRED` conditionally |
-| `AuditEntry.node_id` | Initialized `None` by builders (`mcp/proxy.rs:862-870`; `http/proxy.rs:924-933`); populated by lineage when enabled (`core/src/lineage.rs:107-126`) | Validated, persisted, hashed (`audit.rs:280-383,605-745`). | `WIRED` conditionally |
-| `AuditEntry.node_seq_num` | Same builders; lineage `lineage.rs:107-126` | Validated, persisted, hashed. | `WIRED` conditionally |
-| `AuditEntry.node_prev_hash` | Same builders; lineage `lineage.rs:107-126` | Validated, persisted, hashed. | `WIRED` conditionally |
-| `AuditEntry.agent_id` | Initialized `None`; lineage session may populate (`lineage.rs:107-126`) | Persisted/hashed (`audit.rs:280-383,605-745`). | `WIRED` conditionally |
+| `AuditEntry.node_id` | Initialized `None` by builders (`mcp/proxy.rs:862-870`; `http/proxy.rs:924-933`); populated by lineage when enabled (`core/src/lineage.rs:128-147`) | Validated, persisted, hashed (`audit.rs:280-383,605-745`). | `WIRED` conditionally |
+| `AuditEntry.node_seq_num` | Same builders; lineage `lineage.rs:128-147` | Validated, persisted, hashed. | `WIRED` conditionally |
+| `AuditEntry.node_prev_hash` | Same builders; lineage `lineage.rs:128-147` | Validated, persisted, hashed. | `WIRED` conditionally |
+| `AuditEntry.agent_id` | Initialized `None`; lineage session may populate (`lineage.rs:128-147`) | Persisted/hashed (`audit.rs:280-383,605-745`). | `WIRED` conditionally |
 | `AuditEntry.session_id` | Initialized `None`; lineage session may populate | Persisted/hashed and checked for continuity. | `WIRED` conditionally |
 | `AuditEntry.session_seq` | Initialized `None`; lineage may populate | Persisted/hashed and checked for continuity. | `WIRED` conditionally |
 | `AuditEntry.prev_session_hash` | Initialized `None`; lineage may populate | Persisted/hashed and checked for continuity. | `WIRED` conditionally |
 | `AuditEntry.pid` | Initialized `None`; lineage may populate | Persisted/hashed. | `WIRED` conditionally |
 | `AuditEntry.rule_id` | Optional field at `audit.rs:34`; populated from policy decisions in MCP `proxy.rs:734-785,856-870` and HTTP `proxy.rs:438-475,885-922`; lifecycle events use `None`, while post-policy and response-stream failure events use fixed categories. | Optional `AuditLogLine` field (`audit.rs:117`), copied at `:357-383`, and included in `HashMaterial` and reconstruction (`:163,717-745`). | `WIRED`; omitted for `None`, included in the hash when present |
-| `AuditEntry.schema_version` | Optional field at `audit.rs:36`; proxies set `"0.1.0"` (`mcp/proxy.rs:856`; `http/proxy.rs:904`); lifecycle entries also set it (`core/lineage.rs:159`). | Persisted at `AuditLogLine.schema_version` (`audit.rs:119`) and hashed through `HashMaterial.schema_version` (`:165,717-745`). Writers and verifiers accept absent legacy `v0.1.0` or `"0.1.0"` and reject other versions (`:292-297,605-612,663-667`). | `WIRED`; legacy-optional and version-validated |
+| `AuditEntry.schema_version` | Optional field at `audit.rs:36`; proxies set `"0.1.0"` (`mcp/proxy.rs:856`; `http/proxy.rs:904`); lifecycle entries also set it (`core/lineage.rs:183`). | Persisted at `AuditLogLine.schema_version` (`audit.rs:119`) and hashed through `HashMaterial.schema_version` (`:165,717-745`). Writers and verifiers accept absent legacy `v0.1.0` or `"0.1.0"` and reject other versions (`:292-297,605-612,663-667`). | `WIRED`; legacy-optional and version-validated |
 | `AuditEntry.reason` | Optional field at `audit.rs:38`; populated from policy deny/shadow-deny decisions and sanitized (`mcp/proxy.rs:740-762,856-858`; `http/proxy.rs:438-475,885-922`) or set to a constant post-policy failure category (`http/proxy.rs:693-757,865-883`). | Persisted at `AuditLogLine.reason` (`audit.rs:121`) and hashed through `HashMaterial.reason` (`:167,717-745`); absent on allow and ordinary lifecycle events. | `WIRED` for policy denials and categorized HTTP rejection events; optional and hash-protected |
-| `AuditEntry.raw_context_hash` | Optional field at `audit.rs:40`; copied from `CanonicalIntent` in MCP and HTTP builders (`mcp/proxy.rs:858`; `http/proxy.rs:906`); lifecycle entries use `None` (`core/lineage.rs:161`). | Persisted at `AuditLogLine.raw_context_hash` (`audit.rs:123`) and hashed through `HashMaterial.raw_context_hash` (`:169,717-745`). | `WIRED` for intent records; optional and hash-protected |
+| `AuditEntry.raw_context_hash` | Optional field at `audit.rs:40`; copied from `CanonicalIntent` in MCP and HTTP builders (`mcp/proxy.rs:858`; `http/proxy.rs:906`); lifecycle entries use `None` (`core/lineage.rs:185`). | Persisted at `AuditLogLine.raw_context_hash` (`audit.rs:123`) and hashed through `HashMaterial.raw_context_hash` (`:169,717-745`). | `WIRED` for intent records; optional and hash-protected |
 
 ### Request and context structs
 

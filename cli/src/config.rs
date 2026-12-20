@@ -108,6 +108,33 @@ pub struct HttpProxySettings {
     pub allowed_private_hosts: Vec<String>,
 }
 
+#[derive(Deserialize)]
+struct InventorySigningConfig {
+    node: NodeIdentityConfig,
+}
+
+/// Loads an explicit identity without opening an audit file or creating node state.
+pub fn load_inventory_signer(path: &Path) -> Result<NodeSigner, ConfigError> {
+    let text = fs::read_to_string(path)
+        .map_err(|error| ConfigError::Invalid(format!("could not read signing config: {error}")))?;
+    let config: InventorySigningConfig = Figment::new()
+        .merge(Toml::string(&text))
+        .extract()
+        .map_err(|_| {
+            ConfigError::Invalid("invalid signing config TOML or node identity fields".to_owned())
+        })?;
+    let node_id = config.node.node_id.ok_or_else(|| {
+        ConfigError::Invalid("node.node_id is required for inventory signing".to_owned())
+    })?;
+    let key = config.node.signing_key_hex.ok_or_else(|| {
+        ConfigError::Invalid("node.signing_key_hex is required for inventory signing".to_owned())
+    })?;
+    Ok(NodeSigner::for_inventory(
+        node_id,
+        SigningKey::from_bytes(&decode_key(&key, "node.signing_key_hex")?),
+    )?)
+}
+
 impl AppConfig {
     pub fn node_signer(&self, quota: &QuotaManager) -> Result<Arc<NodeSigner>, ConfigError> {
         let state_path = quota.state_path();

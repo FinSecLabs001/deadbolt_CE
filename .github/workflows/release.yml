@@ -36,7 +36,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Set source timestamp
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
       - name: Configure private dependency credentials
@@ -103,9 +106,9 @@ jobs:
           cp LICENSE NOTICE package/
           archive="deadbolt-${edition}-${VERSION}-${PLATFORM}"
           if [[ "$PLATFORM" == windows-* ]]; then
-            python -c 'import shutil, sys; shutil.make_archive(sys.argv[1], "zip", root_dir="package")' "release-assets/$archive"
+            python .github/scripts/release_assets.py archive package "release-assets/${archive}.zip" "$SOURCE_DATE_EPOCH"
           else
-            tar -C package -czf "release-assets/${archive}.tar.gz" .
+            python .github/scripts/release_assets.py archive package "release-assets/${archive}.tar.gz" "$SOURCE_DATE_EPOCH"
           fi
       - uses: actions/upload-artifact@v4
         with:
@@ -119,6 +122,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
       PRIV_DEPS: ${{ github.event.repository.name == 'Deadbolt-Enterprise' && secrets.PRIV_DEPS || '' }}
@@ -126,7 +130,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Set source timestamp
+        shell: bash
+        run: echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@1.99.1
       - name: Configure private dependency credentials
         if: github.event.repository.name == 'Deadbolt-Enterprise'
         shell: bash
@@ -138,15 +145,52 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3.8.1
+        with:
+          cosign-release: 'v2.4.3'
+      - name: Test release packaging and offline signatures
+        run: python .github/scripts/test_release_assets.py
       - name: Generate CycloneDX SBOM
         run: |
-          cargo install --locked cargo-cyclonedx
+          cargo install --locked --version 0.5.10 cargo-cyclonedx
           cargo cyclonedx --manifest-path cli/Cargo.toml --format json --describe crate --target all
           mv cli/bom.json release-assets/deadbolt-sbom.cdx.json
           cp LICENSE NOTICE release-assets/
-      - name: Generate SHA-256 checksums
-        working-directory: release-assets
-        run: sha256sum deadbolt-* > SHA256SUMS.txt
+      - name: Generate checksums and verify keyless signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          shopt -s nullglob
+          archives=(release-assets/*.zip release-assets/*.tar.gz)
+          if [ "${#archives[@]}" -ne 3 ]; then
+            echo "Expected exactly three release archives" >&2
+            exit 1
+          fi
+          python .github/scripts/release_assets.py checksums release-assets
+          python .github/scripts/release_assets.py verify release-assets
+          identity="$(python -c 'import os, re; print("^" + re.escape("https://github.com/" + os.environ["GITHUB_WORKFLOW_REF"]) + "$")')"
+          artifacts=(release-assets/*)
+          for artifact in "${artifacts[@]}"; do
+            test -f "$artifact"
+            cosign sign-blob --yes \
+              --output-signature "${artifact}.sig" \
+              --output-certificate "${artifact}.pem" \
+              --bundle "${artifact}.sigstore.json" \
+              "$artifact"
+            test -s "${artifact}.sig"
+            test -s "${artifact}.pem"
+            test -s "${artifact}.sigstore.json"
+            cosign verify-blob \
+              --signature "${artifact}.sig" \
+              --certificate "${artifact}.pem" \
+              --bundle "${artifact}.sigstore.json" \
+              --certificate-identity-regexp "$identity" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              "$artifact"
+          done
+          python .github/scripts/release_assets.py verify release-assets
       - name: Upload archives to Cloudflare R2
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -158,23 +202,15 @@ jobs:
           test -n "$AWS_ACCESS_KEY_ID"
           test -n "$AWS_SECRET_ACCESS_KEY"
           test -n "$R2_ENDPOINT_URL"
-          shopt -s nullglob
-          archives=(release-assets/*.zip release-assets/*.tar.gz)
-          if [ "${#archives[@]}" -ne 3 ]; then
-            echo "Expected exactly three release archives" >&2
-            exit 1
-          fi
-          for archive in "${archives[@]}"; do
-            aws s3 cp "$archive" "s3://deadbolt-releases/${archive##*/}" --endpoint-url "$R2_ENDPOINT_URL"
+          for artifact in release-assets/*; do
+            test -f "$artifact"
+            aws s3 cp "$artifact" "s3://deadbolt-releases/${artifact##*/}" --endpoint-url "$R2_ENDPOINT_URL"
           done
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            release-assets/deadbolt-*
-            release-assets/SHA256SUMS.txt
-            release-assets/LICENSE
-            release-assets/NOTICE
+            release-assets/*
           fail_on_unmatched_files: true
 
   sync-compliance:

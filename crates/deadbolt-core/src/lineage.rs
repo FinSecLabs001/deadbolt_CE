@@ -19,7 +19,7 @@ const INITIAL_HASH: &str = "0000000000000000000000000000000000000000000000000000
 pub struct NodeSigner {
     node_id: String,
     signing_key: SigningKey,
-    verifier: HandoffVerifier,
+    verifier: Option<HandoffVerifier>,
 }
 
 pub struct LineageSession {
@@ -52,7 +52,19 @@ impl NodeSigner {
         Ok(Self {
             node_id,
             signing_key,
-            verifier,
+            verifier: Some(verifier),
+        })
+    }
+
+    /// Constructs a signer for read-only inventory operations without creating state files.
+    pub fn for_inventory(node_id: String, signing_key: SigningKey) -> Result<Self, DeadboltError> {
+        if node_id.trim().is_empty() {
+            return Err(invalid("local node ID is empty"));
+        }
+        Ok(Self {
+            node_id,
+            signing_key,
+            verifier: None,
         })
     }
 
@@ -64,14 +76,23 @@ impl NodeSigner {
         self.signing_key.verifying_key()
     }
 
+    /// Signs the exact canonical inventory bytes.
+    pub fn sign_inventory(&self, inventory: &[u8]) -> Signature {
+        self.signing_key.sign(inventory)
+    }
+
     pub async fn begin(
         &self,
         token: Option<SessionHandoffToken>,
         audit: &dyn AuditSink,
         protocol: &str,
     ) -> Result<LineageSession, DeadboltError> {
+        let verifier = self
+            .verifier
+            .as_ref()
+            .ok_or_else(|| invalid("inventory signer cannot manage sessions"))?;
         if let Some(token) = token {
-            self.verifier.verify_and_consume(&token)?;
+            verifier.verify_and_consume(&token)?;
             let migrating = token.source_node_id != self.node_id;
             let mut session = LineageSession {
                 session_id: token.session_id,
@@ -127,6 +148,9 @@ impl NodeSigner {
     }
 
     pub fn issue(&self, session: &LineageSession) -> Result<SessionHandoffToken, DeadboltError> {
+        if self.verifier.is_none() {
+            return Err(invalid("inventory signer cannot issue session handoffs"));
+        }
         let now = Utc::now();
         let mut token = SessionHandoffToken {
             jti: Uuid::now_v7(),
@@ -408,6 +432,9 @@ mod tests {
         let sink_a = JsonlHashChainSink::open(&log_a).await?;
         let sink_b = JsonlHashChainSink::open(&log_b).await?;
         let session = signer_a.begin(None, &sink_a, "http").await?;
+        let inventory_signer = NodeSigner::for_inventory("inventory".to_owned(), ka.clone())?;
+        assert!(inventory_signer.begin(None, &sink_a, "http").await.is_err());
+        assert!(inventory_signer.issue(&session).is_err());
         let token = signer_a.issue(&session)?;
         let migrated = signer_b.begin(Some(token.clone()), &sink_b, "http").await?;
         assert_eq!(migrated.session_id, session.session_id);

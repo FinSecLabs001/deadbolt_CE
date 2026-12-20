@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod broker;
 pub mod control;
+pub mod discovery;
 pub mod error;
 pub mod file_paths;
 pub mod intent;
