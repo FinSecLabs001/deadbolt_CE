@@ -6,17 +6,26 @@ use sqlparser::{
         Expr, Ident, ObjectName, Query, SetExpr, Statement, TopQuantity, Value as SqlValue, Visit,
         Visitor,
     },
-    dialect::GenericDialect,
+    dialect::{
+        Dialect, MsSqlDialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect, SnowflakeDialect,
+    },
     parser::Parser,
 };
 
 pub(crate) fn argument_shapes(arguments: &Value, allowlist: &[String]) -> Value {
     let mut paths = Map::new();
-    collect_shapes(arguments, "", allowlist, &mut paths);
+    let dialect_hint = arguments.get("sql_dialect");
+    collect_shapes(arguments, "", allowlist, dialect_hint, &mut paths);
     Value::Object(paths)
 }
 
-fn collect_shapes(value: &Value, path: &str, allowlist: &[String], paths: &mut Map<String, Value>) {
+fn collect_shapes(
+    value: &Value,
+    path: &str,
+    allowlist: &[String],
+    dialect_hint: Option<&Value>,
+    paths: &mut Map<String, Value>,
+) {
     let mut shape = Map::new();
     let value_type = match value {
         Value::Null => "null",
@@ -30,13 +39,12 @@ fn collect_shapes(value: &Value, path: &str, allowlist: &[String], paths: &mut M
     match value {
         Value::String(text) => {
             shape.insert("byte_length".to_owned(), json!(text.len()));
-            if allowlist.iter().any(|allowed| allowed == path) {
-                shape.insert("value".to_owned(), value.clone());
-            }
-            if let Some(metadata) = sql_metadata(text)
+            if let Some(metadata) = sql_metadata(text, dialect_hint)
                 && let Some(metadata) = metadata.as_object()
             {
                 shape.extend(metadata.clone());
+            } else if allowlist.iter().any(|allowed| allowed == path) {
+                shape.insert("value".to_owned(), value.clone());
             }
         }
         Value::Bool(_) if allowlist.iter().any(|allowed| allowed == path) => {
@@ -54,13 +62,25 @@ fn collect_shapes(value: &Value, path: &str, allowlist: &[String], paths: &mut M
             for (key, child) in object {
                 if !sensitive_key(key) {
                     let escaped = key.replace('~', "~0").replace('/', "~1");
-                    collect_shapes(child, &format!("{path}/{escaped}"), allowlist, paths);
+                    collect_shapes(
+                        child,
+                        &format!("{path}/{escaped}"),
+                        allowlist,
+                        dialect_hint,
+                        paths,
+                    );
                 }
             }
         }
         Value::Array(array) => {
             for (index, child) in array.iter().enumerate() {
-                collect_shapes(child, &format!("{path}/{index}"), allowlist, paths);
+                collect_shapes(
+                    child,
+                    &format!("{path}/{index}"),
+                    allowlist,
+                    dialect_hint,
+                    paths,
+                );
             }
         }
         _ => {}
@@ -88,18 +108,51 @@ fn sensitive_key(key: &str) -> bool {
     .any(|sensitive| normalized.contains(sensitive))
 }
 
-fn sql_metadata(text: &str) -> Option<Value> {
+fn sql_metadata(text: &str, hint: Option<&Value>) -> Option<Value> {
     if !looks_like_sql(text) {
         return None;
     }
-    let statements = match Parser::parse_sql(&GenericDialect {}, text) {
-        Ok(statements) if !statements.is_empty() => statements,
-        _ => {
-            return Some(json!({
-                "sql_extraction_status": "parse_failed",
-                "sql_statements": [],
-            }));
+    let dialects: [(&str, &dyn Dialect); 5] = [
+        ("postgres", &PostgreSqlDialect {}),
+        ("mysql", &MySqlDialect {}),
+        ("sqlite", &SQLiteDialect {}),
+        ("snowflake", &SnowflakeDialect {}),
+        ("mssql", &MsSqlDialect {}),
+    ];
+    let hint = match hint {
+        None => None,
+        Some(Value::String(hint)) => match hint.to_ascii_lowercase().as_str() {
+            "postgres" | "postgresql" => Some("postgres"),
+            "mysql" => Some("mysql"),
+            "sqlite" => Some("sqlite"),
+            "snowflake" => Some("snowflake"),
+            "mssql" | "tsql" => Some("mssql"),
+            _ => Some("unknown"),
+        },
+        Some(_) => Some("unknown"),
+    };
+    if hint == Some("unknown") {
+        return Some(json!({
+            "sql_dialect": "unknown",
+            "sql_extraction_status": "incomplete",
+            "sql_statements": [],
+        }));
+    }
+    let parsed = dialects.iter().find_map(|(name, dialect)| {
+        if hint.is_some_and(|hint| hint != *name) {
+            return None;
         }
+        match Parser::parse_sql(*dialect, text) {
+            Ok(statements) if !statements.is_empty() => Some((*name, statements)),
+            _ => None,
+        }
+    });
+    let Some((dialect, statements)) = parsed else {
+        return Some(json!({
+            "sql_dialect": hint,
+            "sql_extraction_status": "parse_error",
+            "sql_statements": [],
+        }));
     };
     let statement_metadata: Vec<_> = statements.iter().map(statement_metadata).collect();
     let extraction_status = if statement_metadata
@@ -111,19 +164,33 @@ fn sql_metadata(text: &str) -> Option<Value> {
         "complete"
     };
     Some(json!({
+        "sql_dialect": dialect,
         "sql_extraction_status": extraction_status,
         "sql_statements": statement_metadata,
     }))
 }
 
 fn looks_like_sql(text: &str) -> bool {
-    let Some(first) = text
-        .split_whitespace()
+    let mut remaining = text.trim_start();
+    loop {
+        if let Some(comment) = remaining.strip_prefix("--") {
+            let Some((_, rest)) = comment.split_once('\n') else {
+                return false;
+            };
+            remaining = rest.trim_start();
+        } else if let Some(comment) = remaining.strip_prefix("/*") {
+            let Some((_, rest)) = comment.split_once("*/") else {
+                return false;
+            };
+            remaining = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    let first = remaining
+        .split(|character: char| !character.is_ascii_alphabetic())
         .next()
-        .map(|word| word.trim_matches(|character: char| !character.is_ascii_alphabetic()))
-    else {
-        return false;
-    };
+        .unwrap_or("");
     matches!(
         first.to_ascii_lowercase().as_str(),
         "select"
@@ -139,6 +206,12 @@ fn looks_like_sql(text: &str) -> bool {
             | "explain"
             | "grant"
             | "revoke"
+            | "values"
+            | "pragma"
+            | "exec"
+            | "execute"
+            | "show"
+            | "use"
     )
 }
 
@@ -377,13 +450,47 @@ mod tests {
             shapes["/parameterized"]["sql_statements"][0]["limit_value"],
             json!(null)
         );
-        assert_eq!(shapes["/invalid"]["sql_extraction_status"], "parse_failed");
+        assert_eq!(shapes["/invalid"]["sql_extraction_status"], "parse_error");
         assert_eq!(shapes["/invalid"]["sql_statements"], json!([]));
         assert_eq!(shapes["/query"]["sql_extraction_status"], "complete");
         assert_eq!(
             shapes["/cte"]["sql_statements"][0]["tables_accessed"],
             json!(["actual"])
         );
+        assert!(!shapes.to_string().contains("private"));
+    }
+
+    #[test]
+    fn selects_dialect_and_never_allowlists_sql_literals() {
+        for (hint, expected) in [
+            ("postgres", "postgres"),
+            ("mysql", "mysql"),
+            ("sqlite", "sqlite"),
+            ("snowflake", "snowflake"),
+            ("tsql", "mssql"),
+        ] {
+            let args =
+                json!({"sql_dialect":hint,"query":"SELECT * FROM accounts WHERE name = 'private'"});
+            let shapes = argument_shapes(&args, &["/query".to_owned()]);
+            assert_eq!(shapes["/query"]["sql_dialect"], expected);
+            assert_eq!(shapes["/query"]["sql_extraction_status"], "complete");
+            assert!(shapes["/query"].get("value").is_none());
+            assert!(!shapes.to_string().contains("private"));
+        }
+        let shapes = argument_shapes(&json!({"query":"SELECT 1"}), &[]);
+        assert_eq!(shapes["/query"]["sql_dialect"], "postgres");
+        let shapes = argument_shapes(
+            &json!({"sql_dialect":"unsupported","query":"SELECT 1"}),
+            &[],
+        );
+        assert_eq!(shapes["/query"]["sql_dialect"], "unknown");
+        assert_eq!(shapes["/query"]["sql_extraction_status"], "incomplete");
+        let shapes = argument_shapes(
+            &json!({"query":"-- private comment\n/* private */ SELECT 1"}),
+            &["/query".to_owned()],
+        );
+        assert_eq!(shapes["/query"]["sql_extraction_status"], "complete");
+        assert!(shapes["/query"].get("value").is_none());
         assert!(!shapes.to_string().contains("private"));
     }
 

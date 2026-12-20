@@ -482,10 +482,20 @@ and `PolicyMetadata` declarations are at `:45-62`.
 
 ### SQL telemetry extraction status
 
+SQL-looking argument strings are advisory shadow telemetry, not enforcement
+inputs. A top-level `sql_dialect` argument can select `postgres` (also
+`postgresql`), `mysql`, `sqlite`, `snowflake`, or `mssql` (also `tsql`). Without
+a hint, the first successful parse in that order is reported; this is a
+deterministic choice, not proof of the query's originating dialect. Unknown
+hints produce incomplete telemetry instead of falling back. SQL-looking
+strings never expose their raw contents through the shadow value allowlist
+(`crates/deadbolt-core/src/telemetry.rs:15-76,111-216`).
+
 | Field | Populated | Consumed / persisted | Status |
 |---|---|---|---|
-| `sql_extraction_status` | SQL-looking input strings are parsed in `crates/deadbolt-core/src/telemetry.rs:91-144` | `complete` on parse success; `parse_failed` with an empty statement list on parse errors; retained in allowlisted shape-only shadow telemetry. | `WIRED`; failures are explicit |
-| `table_extraction_status` | `statement_metadata` matches the `Visit` result (`telemetry.rs:146-200`) | `complete` or `incomplete` is attached per statement and contributes to overall SQL extraction status. | `WIRED`; visitor breaks cannot be reported as complete |
+| `sql_dialect` | Optional top-level request hint or first successfully parsed dialect (`crates/deadbolt-core/src/telemetry.rs:15-18,111-168`) | Persisted in shadow telemetry; unknown hints are reported as `unknown`, and failed unhinted parses have no selected dialect. | `WIRED`; precedence is deterministic, not authoritative detection |
+| `sql_extraction_status` | SQL-looking input strings are parsed in `crates/deadbolt-core/src/telemetry.rs:111-168` | `complete` on successful extraction, `parse_error` on parse failure, and `incomplete` on unknown hints or visitor breaks. | `WIRED`; failures are explicit |
+| `table_extraction_status` | `statement_metadata` matches the `Visit` result (`telemetry.rs:218-276`) | `complete` or `incomplete` is attached per statement and contributes to overall SQL extraction status. | `WIRED`; visitor breaks cannot be reported as complete |
 
 ### CLI configuration and defaults
 
@@ -526,7 +536,7 @@ depend on each call site.
 
 | Location | Behavior | Security / audit consequence |
 |---|---|---|
-| `crates/deadbolt-core/src/telemetry.rs:91-114,146-200` | SQL parse failures and table-visitor breaks receive explicit `sql_extraction_status` / `table_extraction_status`; `statement.visit` is matched rather than discarded. | Partial/failed extraction is marked incomplete or parse_failed in shape-only shadow telemetry; SQL literals remain excluded. |
+| `crates/deadbolt-core/src/telemetry.rs:111-168,218-276` | SQL parse failures and table-visitor breaks receive explicit `sql_extraction_status` / `table_extraction_status`; `statement.visit` is matched rather than discarded. | Partial/failed extraction is marked incomplete or parse_error in shape-only shadow telemetry; SQL-looking strings are not copied as raw values. |
 | `cli/src/config.rs:244` | `let _ = broker` keeps/drops an already-created broker after validation. | Not an ignored construction error; broker construction errors propagate. |
 | `cli/src/config.rs:306-438` | Generated private key files are opened with Unix mode 0600 or assigned a restrictive current-user Windows ACL; failures return `ConfigError`. | The prior non-Unix no-op is removed; key bytes are not logged. |
 | `crates/deadbolt-mcp/src/proxy.rs:192-208,1027-1031` | Relative child working directories are resolved against the proxy process directory; omission uses that directory. | Explicit, tested fixed fallback; path roots derive from the same directory. |
@@ -575,7 +585,10 @@ rule IDs at `:601-631`; it runs `verify_audit_log` on the same file.
 and quota behavior, secret forwarding/DELETE denial, shadow mutation/failure,
 and header sanitization/telemetry. It also reads and verifies disk-backed
 records for malformed framing headers, post-policy SSRF/secret/mutator/transport
-failures, response-stream failures, and context-aware mutation (`:783-1338`).
+failures, response-stream failures, and context-aware mutation (`:783-1495`).
+The multidialect SQL case (`:989-1142`) reads shadow telemetry from disk,
+checks five hinted dialects, precedence, failure states, and query redaction,
+then verifies the chain and detects telemetry tampering.
 Compiler tests cover schema and identity validation, deterministic generated
 headers/hashes, BOM, literal serialization, HTTP constraints, and commercial
 feature rejection (`compiler/src/lib.rs:402-490`).

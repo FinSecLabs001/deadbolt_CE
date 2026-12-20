@@ -986,6 +986,162 @@ async fn sanitizes_headers_and_records_shadow_telemetry() -> Result<(), Box<dyn 
 }
 
 #[tokio::test]
+async fn persists_multidialect_sql_shadow_telemetry_without_queries()
+-> Result<(), Box<dyn std::error::Error>> {
+    let address: SocketAddr = "127.0.0.1:0".parse()?;
+    let listener = TcpListener::bind(address).await?;
+    let upstream_address = listener.local_addr()?;
+    let upstream = Router::new().fallback(any(|| async { StatusCode::OK }));
+    let (shutdown, signal) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, upstream)
+            .with_graceful_shutdown(async {
+                let _ = signal.await;
+            })
+            .await
+    });
+    let directory = tempfile::tempdir()?;
+    let audit_path = directory.path().join("sql-audit.jsonl");
+    let audit = Arc::new(JsonlHashChainSink::open(&audit_path).await?);
+    let policy = Arc::new(RegoEvaluator::new(
+        include_str!("../../../policies/default.rego"),
+        EnforcementMode::Shadow,
+    ));
+    let broker = Arc::new(TestSecretBroker {
+        expected_name: "token".to_owned(),
+        token: "secret".to_owned(),
+    });
+    let config = HttpProxyConfig {
+        upstream_url: Url::parse(&format!("http://{upstream_address}"))?,
+        bind_address: address,
+        max_body_bytes: 4096,
+        allowed_private_hosts: vec!["127.0.0.1".to_owned()],
+        upstream_secret_header: SecretHeaderMapping::new("token", "authorization", "Bearer ")?,
+    };
+    let proxy = HttpReverseProxy::new(config, policy, audit.clone(), broker)?
+        .with_shadow_value_allowlist(vec!["/query".to_owned()]);
+    let cases = [
+        (
+            Some("postgres"),
+            "SELECT id FROM widgets WHERE name = 'private'::text",
+            Some("postgres"),
+            "complete",
+        ),
+        (
+            Some("mysql"),
+            "SELECT `id` FROM `widgets` WHERE name = 'private'",
+            Some("mysql"),
+            "complete",
+        ),
+        (
+            Some("sqlite"),
+            "SELECT id FROM widgets WHERE name = 'private' LIMIT 1",
+            Some("sqlite"),
+            "complete",
+        ),
+        (
+            Some("snowflake"),
+            "SELECT id FROM widgets QUALIFY ROW_NUMBER() OVER (ORDER BY id) = 1",
+            Some("snowflake"),
+            "complete",
+        ),
+        (
+            Some("tsql"),
+            "SELECT TOP (1) [id] FROM [widgets] WHERE [name] = 'private'",
+            Some("mssql"),
+            "complete",
+        ),
+        (None, "SELECT id FROM widgets", Some("postgres"), "complete"),
+        (None, "SELECT FROM", None, "parse_error"),
+        (
+            Some("postgres"),
+            "SELECT * FROM \"\"",
+            Some("postgres"),
+            "incomplete",
+        ),
+        (
+            Some("unknown-dialect"),
+            "SELECT id FROM widgets",
+            Some("unknown"),
+            "incomplete",
+        ),
+    ];
+    let mut bodies = Vec::new();
+    for (hint, query, _, _) in &cases {
+        let mut body = serde_json::json!({ "query": query });
+        if let Some(hint) = hint {
+            body["sql_dialect"] = serde_json::json!(hint);
+        }
+        let body = serde_json::to_vec(&body)?;
+        let request = Request::builder()
+            .method("GET")
+            .uri("/sql")
+            .body(Body::from(body.clone()))?;
+        assert_eq!(
+            proxy.router().oneshot(request).await?.status(),
+            StatusCode::OK
+        );
+        bodies.push(body);
+    }
+    drop(proxy);
+    drop(audit);
+
+    let contents = tokio::fs::read_to_string(&audit_path).await?;
+    let entries: Vec<serde_json::Value> = contents
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(entries.len(), cases.len());
+    for ((entry, body), (_, query, dialect, status)) in entries.iter().zip(&bodies).zip(&cases) {
+        assert_http_audit_fields(
+            entry,
+            "allow",
+            "deadbolt.authz.allow",
+            None,
+            "get",
+            "/sql",
+            &http_raw_hash("GET", "/sql", body),
+        )?;
+        let sql = &entry["shadow_telemetry"]["args"]["/query"];
+        assert_eq!(sql["sql_dialect"].as_str(), *dialect);
+        assert_eq!(sql["sql_extraction_status"], *status);
+        assert_eq!(sql.get("value"), None);
+        assert!(!contents.contains(query));
+        if *status == "complete" {
+            assert_eq!(
+                sql["sql_statements"][0]["table_extraction_status"],
+                "complete"
+            );
+        } else if query == &"SELECT * FROM \"\"" {
+            assert_eq!(
+                sql["sql_statements"][0]["table_extraction_status"],
+                "incomplete"
+            );
+        } else {
+            assert_eq!(sql["sql_statements"], serde_json::json!([]));
+        }
+    }
+    assert!(!contents.contains("private"));
+    verify_audit_logs(std::slice::from_ref(&audit_path)).await?;
+    let tampered_path = directory.path().join("tampered.jsonl");
+    let mut tampered_entries = entries.clone();
+    tampered_entries[0]["shadow_telemetry"]["args"]["/query"]["sql_dialect"] =
+        serde_json::json!("mysql");
+    let mut tampered_contents = String::new();
+    for entry in &tampered_entries {
+        tampered_contents.push_str(&serde_json::to_string(entry)?);
+        tampered_contents.push('\n');
+    }
+    tokio::fs::write(&tampered_path, tampered_contents).await?;
+    assert!(verify_audit_logs(&[tampered_path]).await.is_err());
+    shutdown
+        .send(())
+        .map_err(|_| "upstream stopped before shutdown")?;
+    task.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejects_malformed_framing_headers_with_hashed_audit_events()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
