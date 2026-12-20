@@ -61,6 +61,7 @@ enum Commands {
         files: Vec<PathBuf>,
     },
     /// Discover locally visible AI clients without network access or changes to discovered processes.
+    /// Inventory output contains normalized executable/script paths and other secret-free pinning fields.
     Scan {
         #[arg(long)]
         out: Option<PathBuf>,

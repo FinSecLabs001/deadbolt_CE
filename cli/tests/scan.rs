@@ -3,6 +3,7 @@ use std::{fs, path::Path, process::Command};
 use deadbolt_core::discovery::verify_inventory;
 use ed25519_dalek::SigningKey;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 fn write(path: &Path, contents: &str) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = path.parent() {
@@ -33,9 +34,21 @@ fn scans_redacted_fixtures_signs_and_verifies_on_disk() -> Result<(), Box<dyn st
     let claude = root.join("appdata/Claude/claude_desktop_config.json");
     let cursor = root.join(".cursor/mcp.json");
     let vscode = root.join(".vscode/settings.json");
+    let executable = root.join("fixtures/node.exe");
+    let script = root.join("fixtures/database-server.js");
+    write(&executable, "fixture executable")?;
+    write(&script, "console.log('fixture server');")?;
     write(
         &claude,
-        r#"{"mcpServers":{"database":{"command":"node","args":["password-value"],"env":{"TOKEN":"secret-value"}}}}"#,
+        &serde_json::to_string(&serde_json::json!({
+            "mcpServers": {
+                "database": {
+                    "command": executable.to_string_lossy(),
+                    "args": [script.to_string_lossy(), "password-value"],
+                    "env": {"TOKEN": "secret-value"}
+                }
+            }
+        }))?,
     )?;
     write(
         &cursor,
@@ -95,6 +108,25 @@ fn scans_redacted_fixtures_signs_and_verifies_on_disk() -> Result<(), Box<dyn st
     ] {
         assert!(servers.iter().any(|server| server["source"] == source));
     }
+    let database = servers
+        .iter()
+        .find(|server| server["mcp_server_name"] == "database")
+        .ok_or("database MCP server missing")?;
+    let expected_executable = executable.canonicalize()?.to_string_lossy().into_owned();
+    let expected_script = script.canonicalize()?.to_string_lossy().into_owned();
+    let expected_sha = hex::encode(Sha256::digest(fs::read(&script)?));
+    assert_eq!(database["executable_path"], expected_executable);
+    assert_eq!(database["script_path"], expected_script);
+    assert_eq!(database["sha256"], expected_sha);
+    assert_eq!(database["model_host"], Value::Null);
+    assert_eq!(database["mcp_server_name"], "database");
+
+    let search = servers
+        .iter()
+        .find(|server| server["mcp_server_name"] == "search")
+        .ok_or("search MCP server missing")?;
+    assert_eq!(search["model_host"], "example.test");
+    assert_eq!(search["mcp_server_name"], "search");
     assert!(lines.iter().any(|line| {
         line["type"] == "process" && line["pid"] == 111 && line["classification"] == "claude"
     }));

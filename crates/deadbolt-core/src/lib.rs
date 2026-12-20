@@ -27,5 +27,7 @@ pub use proxy::{HttpMutationContext, NoopRequestMutator, RequestMutator};
 pub use quota::{QuotaManager, QuotaMode, QuotaSession};
 pub use risk_signals::{RiskSignalEnvelope, RiskSignalVerifier, VerifiedRiskSignals};
 
+pub use discovery::{ScanFinding, ScanPaths, ScanRecord};
+
 pub use audit::AuditEntry as AuditEvent;
 pub use error::DeadboltError as CoreError;

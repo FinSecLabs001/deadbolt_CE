@@ -155,8 +155,10 @@ flowchart LR
 
 `discovery.rs:47-146` reads Claude Desktop, Cursor, and VS Code user/workspace
 MCP configurations; JSONC comments and trailing commas are accepted. It records
-hashed server names, transport and counts, never configuration values, command
-arguments, environment names/values, URLs, or raw socket addresses
+safe MCP server names, transport and counts, normalized executable/script paths,
+and SHA-256 digests of resolved target files. Network MCP URLs contribute only
+a lowercased hostname; configuration values, raw command arguments, environment
+names/values, query strings, tokens, and raw socket addresses are never emitted
 (`:148-287`). On Linux, accessible `/proc` process names identify a small set
 of likely AI clients, and matching open socket inodes are compared against
 local TCP and Unix socket tables (`:289-426`). Process classifications are

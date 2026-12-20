@@ -16,6 +16,24 @@ use crate::{DeadboltError, NodeSigner};
 
 const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
 
+/// A canonical, inventory-safe description of one discovery finding.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScanFinding {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_server_name: Option<String>,
+}
+
+/// Backward-compatible name for an inventory finding record.
+pub type ScanRecord = ScanFinding;
+
 /// Locations examined by the scanner. All paths are read-only inputs.
 #[derive(Clone, Debug)]
 pub struct ScanPaths {
@@ -183,13 +201,34 @@ fn scan_config(source: &str, path: Option<&Path>, records: &mut Vec<Value>) {
             } else {
                 "unknown"
             };
+            let executable_path = server
+                .get("command")
+                .and_then(Value::as_str)
+                .and_then(|command| resolve_executable(command, path));
+            let script_path = server
+                .get("args")
+                .and_then(Value::as_array)
+                .and_then(|args| find_target_script(args, path, executable_path.as_deref()));
+            let sha256 = script_path
+                .as_deref()
+                .and_then(hash_normalized_path)
+                .or_else(|| executable_path.as_deref().and_then(hash_normalized_path));
+            let model_host = server
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(normalize_model_host);
             records.push(json!({
                 "type": "mcp_server",
                 "source": source,
                 "server_id_sha256": digest(name.as_bytes()),
                 "transport": transport,
                 "argument_count": server.get("args").and_then(Value::as_array).map(Vec::len),
-                "environment_variable_count": server.get("env").and_then(Value::as_object).map(|v| v.len())
+                "environment_variable_count": server.get("env").and_then(Value::as_object).map(|v| v.len()),
+                "executable_path": executable_path,
+                "script_path": script_path,
+                "sha256": sha256,
+                "model_host": model_host,
+                "mcp_server_name": name
             }));
         }
     } else if servers.is_some() {
@@ -324,11 +363,26 @@ fn scan_processes(root: &Path, records: &mut Vec<Value>) {
         let Some(classification) = classify_process(&comm) else {
             continue;
         };
+        let executable_path = fs::read_link(path.join("exe"))
+            .ok()
+            .and_then(normalize_resolved_path);
+        let script_path = read_bounded(&path.join("cmdline"))
+            .ok()
+            .and_then(|cmdline| find_process_script(&cmdline, executable_path.as_deref(), root));
+        let sha256 = script_path
+            .as_deref()
+            .and_then(hash_normalized_path)
+            .or_else(|| executable_path.as_deref().and_then(hash_normalized_path));
         records.push(json!({
             "type": "process",
             "pid": pid,
             "classification": classification,
-            "classification_basis": "inferred_from_process_name"
+            "classification_basis": "inferred_from_process_name",
+            "executable_path": executable_path,
+            "script_path": script_path,
+            "sha256": sha256,
+            "model_host": null,
+            "mcp_server_name": null
         }));
         if scan_sockets(&path, pid, records).is_err() {
             partial = true;
@@ -421,6 +475,136 @@ fn socket_rows(text: &str, protocol: &str) -> BTreeMap<String, String> {
 
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+fn normalize_model_host(url: &str) -> Option<String> {
+    let authority = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url)
+        .split(['/', '?', '#'])
+        .next()?;
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    let host = if authority.starts_with('[') {
+        authority
+            .split_once(']')
+            .map(|(host, _)| &host[1..])
+            .unwrap_or(authority)
+            .to_owned()
+    } else if authority.matches(':').count() == 1 {
+        authority
+            .split_once(':')
+            .map(|(host, _)| host)
+            .unwrap_or(authority)
+            .to_owned()
+    } else {
+        authority.to_owned()
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+fn normalize_resolved_path(path: PathBuf) -> Option<String> {
+    let text = path.to_string_lossy();
+    let text = text.strip_suffix(" (deleted)").unwrap_or(&text);
+    let path = PathBuf::from(text);
+    let normalized = if path.is_absolute() {
+        fs::canonicalize(&path).unwrap_or(path)
+    } else {
+        fs::canonicalize(&path).ok()?
+    };
+    normalized
+        .is_file()
+        .then(|| normalized.to_string_lossy().into_owned())
+}
+
+fn resolve_executable(command: &str, config_path: &Path) -> Option<String> {
+    if command.is_empty() {
+        return None;
+    }
+    let command_path = Path::new(command);
+    if command_path.is_absolute() || command.contains('/') || command.contains('\\') {
+        let candidate = if command_path.is_absolute() {
+            command_path.to_owned()
+        } else {
+            config_path
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join(command_path)
+        };
+        return normalize_resolved_path(candidate);
+    }
+    env::var_os("PATH").and_then(|paths| {
+        env::split_paths(&paths).find_map(|dir| normalize_resolved_path(dir.join(command_path)))
+    })
+}
+
+fn find_target_script(
+    args: &[Value],
+    config_path: &Path,
+    executable_path: Option<&str>,
+) -> Option<String> {
+    let base = config_path.parent().unwrap_or(Path::new("."));
+    args.iter()
+        .filter_map(Value::as_str)
+        .filter_map(|arg| normalize_script_candidate(base.join(arg), executable_path))
+        .next()
+}
+
+fn find_process_script(
+    cmdline: &[u8],
+    executable_path: Option<&str>,
+    proc_root: &Path,
+) -> Option<String> {
+    let mut executable_seen = false;
+    for argument in cmdline
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+    {
+        let text = String::from_utf8(argument.to_vec()).ok()?;
+        if !executable_seen {
+            executable_seen = true;
+            continue;
+        }
+        let candidate = PathBuf::from(text);
+        if let Some(path) = normalize_script_candidate(candidate, executable_path) {
+            return Some(path);
+        }
+    }
+    let _ = proc_root;
+    None
+}
+
+fn normalize_script_candidate(path: PathBuf, executable_path: Option<&str>) -> Option<String> {
+    if executable_path.is_some_and(|executable| Path::new(executable) == path) {
+        return None;
+    }
+    let normalized = fs::canonicalize(path).ok()?;
+    if normalized.is_file() {
+        Some(normalized.to_string_lossy().into_owned())
+    } else {
+        None
+    }
+}
+
+fn hash_normalized_path(path: &str) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Some(hex::encode(hasher.finalize()))
 }
 
 #[derive(Deserialize, Serialize)]
