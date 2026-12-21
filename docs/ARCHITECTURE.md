@@ -345,7 +345,9 @@ flowchart TD
     H --> I["Audit decision and optional rule_id to JSONL hash-chain sink"]
     I --> J{"Decision"}
     J -->|Deny| L["JSON-RPC error to caller; do not forward"]
-    J -->|Allow / ShadowDeny| M["Mutate request; validate path again"]
+    J -->|Allow / ShadowDeny| S["If pins required, probe live tools/list"]
+    S -->|schema rejection| L
+    S -->|verified| M["Mutate request; validate path again"]
     M --> N["Add lineage metadata, serialize and write to child stdin"]
     D --> N
     E --> L
@@ -372,6 +374,11 @@ sequenceDiagram
     alt Deny
         Proxy-->>Client: JSON-RPC error; child does not receive request
     else Allow or shadow behavior
+        opt Required schema pins
+            Proxy->>Child: internal tools/list probe
+            Child-->>Proxy: current tool schemas
+            Proxy->>Audit: record schema rejection before mutation, if any
+        end
         Proxy->>Proxy: mutate request and re-check path
         Proxy->>Child: serialize and write request to child stdin
         Child-->>Proxy: response on child stdout
@@ -408,7 +415,8 @@ calls; calls and handoffs are denied while any list response is outstanding.
 current connection has accepted and most recently observed the tool's pinned
 schema. With lineage enabled, that digest must also match the active session
 pin, including after a handoff; the new connection must first obtain a matching
-`tools/list` result. Calls redirected by a request mutator are checked again.
+`tools/list` result. In required-pin mode, a mutator cannot redirect a call to a
+different tool after the pre-mutation verification.
 The mode defaults to false for CE compatibility. Without lineage the pin scope
 is the stdio connection. Signed handoff tokens carry session pins, and response
 tokens are issued after response inspection. A token that would discard pins
@@ -416,7 +424,8 @@ already known to the current live session is rejected. Empty pin maps are
 omitted from signed claims for compatibility with earlier tokens.
 
 With required pins enabled, each authorized `tools/call` also triggers an
-internal `tools/list` probe after mutation and before forwarding. Synthetic
+internal `tools/list` probe before request mutation or JIT credential resolution.
+An unpinned or changed schema is denied and audited before the mutator runs. Synthetic
 request IDs are correlated locally and their responses are not relayed. The
 proxy follows pagination (up to 100 pages within a 10-second deadline), rejects
 missing, changed or unpinned tools, and fails closed on malformed responses,

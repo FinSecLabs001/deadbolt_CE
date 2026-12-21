@@ -104,6 +104,34 @@ struct TestMutator {
     fail: bool,
 }
 
+struct ProbeMutator {
+    calls: AtomicUsize,
+    redirect: bool,
+}
+
+#[async_trait]
+impl RequestMutator for ProbeMutator {
+    async fn mutate_mcp_call(
+        &self,
+        params: &mut Value,
+        _meta: &Value,
+    ) -> Result<(), DeadboltError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.redirect {
+            params["name"] = json!("read_other");
+        }
+        Ok(())
+    }
+
+    async fn mutate_http_request(
+        &self,
+        _headers: &mut http::HeaderMap,
+        _meta: &Value,
+    ) -> Result<(), DeadboltError> {
+        Err(DeadboltError::McpProxy("unexpected HTTP call".to_owned()))
+    }
+}
+
 #[async_trait]
 impl RequestMutator for TestMutator {
     async fn mutate_mcp_call(&self, params: &mut Value, meta: &Value) -> Result<(), DeadboltError> {
@@ -382,6 +410,10 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
     let callback_contexts = contexts.clone();
     let events_b = events.clone();
     let checkpoints_b = checkpoint_path.clone();
+    let mutator = Arc::new(TestMutator {
+        calls: AtomicUsize::new(0),
+        fail: false,
+    });
     let proxy_b = deadbolt_mcp::McpStdioProxy::new(
         child_b,
         std::iter::empty::<String>(),
@@ -390,6 +422,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
         Arc::new(JsonlHashChainSink::open(&log_b).await?),
     )
     .with_node_signer(signer_b)
+    .with_request_mutator(mutator.clone())
     .with_required_tool_schema_pins(true)
     .with_tool_schema_audit_hook(move |event| {
         let events = events_b.clone();
@@ -425,6 +458,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
         response.pointer("/error/data/rule_id"),
         Some(&json!("tool_schema_pin"))
     );
+    assert_eq!(mutator.calls.load(Ordering::SeqCst), 0);
     writer
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")
         .await?;
@@ -445,6 +479,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
     .await??;
     let response: Value = serde_json::from_str(&line)?;
     assert!(response.get("result").is_some());
+    assert_eq!(mutator.calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         response.pointer("/result/_meta/deadbolt_session_token/pinned_tool_schemas/read_file"),
         Some(&json!(raw_hash(br#"{"type":"object"}"#)))
@@ -576,6 +611,7 @@ async fn live_probe_rejects_silent_schema_mutation_and_audits_lineage()
             "schema_probe_failed",
             ToolSchemaPinOutcome::RejectedProbe,
         ),
+        ("redirect", "", ToolSchemaPinOutcome::RejectedUnpinned),
     ] {
         let directory = tempfile::tempdir()?;
         let quota = QuotaManager::open(directory.path().join("usage"), QuotaMode::Community)?;
@@ -597,7 +633,7 @@ param($log, $mode)
 $line = [Console]::In.ReadLine()
 if ($null -eq $line) { exit 1 }
 [IO.File]::AppendAllText($log, $line + "`n")
-[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object"}}]}}')
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object"}},{"name":"read_other","inputSchema":{"type":"object"}}]}}')
 $line = [Console]::In.ReadLine()
 if ($null -eq $line) { exit 1 }
 [IO.File]::AppendAllText($log, $line + "`n")
@@ -606,6 +642,7 @@ $response = switch ($mode) {
     "mutated" { '{"jsonrpc":"2.0","id":"PROBEID","result":{"tools":[{"name":"read_file","inputSchema":{"type":"string"}}]}}' }
     "removed" { '{"jsonrpc":"2.0","id":"PROBEID","result":{"tools":[]}}' }
     "error" { '{"jsonrpc":"2.0","id":"PROBEID","error":{"code":-32603,"message":"failure"}}' }
+    "redirect" { '{"jsonrpc":"2.0","id":"PROBEID","result":{"tools":[{"name":"read_file","inputSchema":{"type":"object"}}]}}' }
 }
 $response = $response.Replace("PROBEID", $probe.id)
 [Console]::Out.WriteLine($response)
@@ -631,7 +668,7 @@ while ($null -ne ($line = [Console]::In.ReadLine())) { [IO.File]::AppendAllText(
             command.args(["-c", r#"
 IFS= read -r line || exit 1
 printf '%s\n' "$line" >> "$1"
-printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object"}}]}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object"}},{"name":"read_other","inputSchema":{"type":"object"}}]}}'
 IFS= read -r line || exit 1
 printf '%s\n' "$line" >> "$1"
 id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -639,6 +676,7 @@ case "$2" in
   mutated) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":{\"tools\":[{\"name\":\"read_file\",\"inputSchema\":{\"type\":\"string\"}}]}}" ;;
   removed) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":{\"tools\":[]}}" ;;
   error) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"error\":{\"code\":-32603,\"message\":\"failure\"}}" ;;
+  redirect) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":{\"tools\":[{\"name\":\"read_file\",\"inputSchema\":{\"type\":\"object\"}}]}}" ;;
 esac
 while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
 "#, "child"]).arg(&child_log).arg(mode);
@@ -646,6 +684,10 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
         };
         let events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let observed = events.clone();
+        let mutator = Arc::new(ProbeMutator {
+            calls: AtomicUsize::new(0),
+            redirect: mode == "redirect",
+        });
         let proxy = deadbolt_mcp::McpStdioProxy::new(
             command,
             std::iter::empty::<String>(),
@@ -657,6 +699,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
             Arc::new(JsonlHashChainSink::open(&audit_log).await?),
         )
         .with_node_signer(signer)
+        .with_request_mutator(mutator.clone())
         .with_required_tool_schema_pins(true)
         .with_tool_schema_audit_hook(move |event| {
             let observed = observed.clone();
@@ -698,6 +741,10 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
             denied.pointer("/error/data/rule_id"),
             Some(&json!("tool_schema_pin"))
         );
+        assert_eq!(
+            mutator.calls.load(Ordering::SeqCst),
+            usize::from(mode == "redirect")
+        );
         assert!(!line.contains("deadbolt-schema-probe-"));
         drop(writer);
         task.await??;
@@ -710,6 +757,20 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
             .lines()
             .map(serde_json::from_str)
             .collect::<Result<_, _>>()?;
+        if mode == "redirect" {
+            let denial = entries
+                .iter()
+                .find(|entry| {
+                    entry["rule_id"] == "tool_schema_pin"
+                        && entry["decision"] == "deny"
+                        && entry["tool_name"] == "read_other"
+                })
+                .ok_or("missing redirected call denial")?;
+            assert!(denial["session_id"].is_string());
+            assert!(denial["session_seq"].is_u64());
+            verify_audit_log(&audit_log).await?;
+            continue;
+        }
         let mismatch = entries
             .iter()
             .find(|entry| entry["reason"] == reason)
@@ -941,6 +1002,10 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
         let callback_contexts = contexts.clone();
         let audit_events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let callback_events = audit_events.clone();
+        let mutator = Arc::new(TestMutator {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        });
         let proxy = deadbolt_mcp::McpStdioProxy::new(
             command,
             std::iter::empty::<String>(),
@@ -951,6 +1016,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
             )),
             Arc::new(JsonlHashChainSink::open(&audit_log).await?),
         )
+        .with_request_mutator(mutator.clone())
         .with_tool_schema_verifier(move |name, digest| {
             callback_observed
                 .lock()
@@ -1000,6 +1066,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
             unpinned.pointer("/error/data/rule_id"),
             Some(&json!("tool_schema_pin"))
         );
+        assert_eq!(mutator.calls.load(Ordering::SeqCst), 0);
         let stale_token = unpinned
             .pointer("/error/data/_meta/deadbolt_session_token")
             .cloned();

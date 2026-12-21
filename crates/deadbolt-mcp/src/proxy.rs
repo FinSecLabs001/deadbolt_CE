@@ -844,6 +844,113 @@ impl McpStdioProxy {
             }
             if let Some(decision_meta) = forward {
                 if let Some(decision_meta) = decision_meta {
+                    let original_tool = match request.operation() {
+                        Ok(McpOperation::ToolCall(params)) => params,
+                        _ => {
+                            return Err(DeadboltError::McpProtocol(
+                                "authorized tools/call is invalid".to_owned(),
+                            ));
+                        }
+                    };
+                    if self.require_pinned_tool_schemas {
+                        let Some(mut observation) = self
+                            .schema_call_event(&schema_state, &original_tool.name)
+                            .await
+                        else {
+                            return Err(DeadboltError::McpProxy(
+                                "required schema verification is unavailable".to_owned(),
+                            ));
+                        };
+                        if observation.outcome != ToolSchemaPinOutcome::Verified {
+                            let mut intent = intent_for_request(
+                                Uuid::new_v4(),
+                                "call",
+                                &original_tool.name,
+                                original_tool.arguments.clone(),
+                                &input_line,
+                            );
+                            intent.tool_name = Some(original_tool.name.clone());
+                            let entry = self.schema_audit(&intent).record(observation).await?;
+                            if request.id.is_some() {
+                                self.write_error(
+                                        &output,
+                                        response_id(&request),
+                                        -32001,
+                                        "tool schema verification failed or is pending",
+                                        Some(json!({"rule_id":"tool_schema_pin","request_id":entry.request_id.to_string()})),
+                                    )
+                                    .await?;
+                            }
+                            continue;
+                        }
+                        let probe =
+                            probe_tool_schema(&mut child_stdin, &schema_state, &original_tool.name)
+                                .await;
+                        match probe {
+                            Ok(Some(digest))
+                                if Some(&digest) == observation.approved_sha256.as_ref() => {}
+                            result => {
+                                let mut state = schema_state.lock().await;
+                                state.blocked.insert(original_tool.name.clone());
+                                let message = match result {
+                                    Ok(Some(digest)) => {
+                                        state
+                                            .observed
+                                            .insert(original_tool.name.clone(), digest.clone());
+                                        observation.observed_sha256 = Some(digest);
+                                        observation.outcome =
+                                            ToolSchemaPinOutcome::RejectedMismatch;
+                                        "live tool schema changed".to_owned()
+                                    }
+                                    Ok(None) => {
+                                        state.observed.remove(&original_tool.name);
+                                        observation.observed_sha256 = None;
+                                        observation.outcome = ToolSchemaPinOutcome::RejectedRemoved;
+                                        "live tool schema was removed".to_owned()
+                                    }
+                                    Err(error) => {
+                                        state.compromised = true;
+                                        observation.observed_sha256 = None;
+                                        observation.outcome = ToolSchemaPinOutcome::RejectedProbe;
+                                        format!("live tool schema probe failed: {error}")
+                                    }
+                                };
+                                drop(state);
+                                let mut intent = intent_for_request(
+                                    Uuid::new_v4(),
+                                    "call",
+                                    &original_tool.name,
+                                    original_tool.arguments.clone(),
+                                    &input_line,
+                                );
+                                intent.tool_name = Some(original_tool.name.clone());
+                                let entry = self.schema_audit(&intent).record(observation).await?;
+                                if request.id.is_some() {
+                                    self.write_error(
+                                            &output,
+                                            response_id(&request),
+                                            -32001,
+                                            message,
+                                            Some(json!({"rule_id":"tool_schema_pin","request_id":entry.request_id.to_string()})),
+                                        ).await?;
+                                }
+                                continue;
+                            }
+                        }
+                        if !self
+                            .enforce_schema_call(
+                                &schema_state,
+                                &request,
+                                &original_tool,
+                                &input_line,
+                                &output,
+                                false,
+                            )
+                            .await?
+                        {
+                            continue;
+                        }
+                    }
                     self.request_mutator
                         .mutate_mcp_call(&mut request.params, &decision_meta)
                         .await?;
@@ -879,69 +986,35 @@ impl McpStdioProxy {
                             ));
                         }
                     };
-                    if self.require_pinned_tool_schemas {
-                        let observation = self.schema_call_event(&schema_state, &params.name).await;
-                        if let Some(mut observation) = observation
-                            && observation.outcome == ToolSchemaPinOutcome::Verified
-                        {
-                            let probe =
-                                probe_tool_schema(&mut child_stdin, &schema_state, &params.name)
-                                    .await;
-                            match probe {
-                                Ok(Some(digest))
-                                    if Some(&digest) == observation.approved_sha256.as_ref() => {}
-                                result => {
-                                    let mut state = schema_state.lock().await;
-                                    state.blocked.insert(params.name.clone());
-                                    let message = match result {
-                                        Ok(Some(digest)) => {
-                                            state
-                                                .observed
-                                                .insert(params.name.clone(), digest.clone());
-                                            observation.observed_sha256 = Some(digest);
-                                            observation.outcome =
-                                                ToolSchemaPinOutcome::RejectedMismatch;
-                                            "live tool schema changed".to_owned()
-                                        }
-                                        Ok(None) => {
-                                            state.observed.remove(&params.name);
-                                            observation.observed_sha256 = None;
-                                            observation.outcome =
-                                                ToolSchemaPinOutcome::RejectedRemoved;
-                                            "live tool schema was removed".to_owned()
-                                        }
-                                        Err(error) => {
-                                            state.compromised = true;
-                                            observation.observed_sha256 = None;
-                                            observation.outcome =
-                                                ToolSchemaPinOutcome::RejectedProbe;
-                                            format!("live tool schema probe failed: {error}")
-                                        }
-                                    };
-                                    drop(state);
-                                    let mut intent = intent_for_request(
-                                        Uuid::new_v4(),
-                                        "call",
-                                        &params.name,
-                                        params.arguments.clone(),
-                                        &input_line,
-                                    );
-                                    intent.tool_name = Some(params.name.clone());
-                                    let entry =
-                                        self.schema_audit(&intent).record(observation).await?;
-                                    if request.id.is_some() {
-                                        self.write_error(
-                                            &output,
-                                            response_id(&request),
-                                            -32001,
-                                            message,
-                                            Some(json!({"rule_id":"tool_schema_pin","request_id":entry.request_id.to_string()})),
-                                        ).await?;
-                                    }
-                                    continue;
-                                }
-                            }
+                    if self.require_pinned_tool_schemas && params.name != original_tool.name {
+                        let mut intent = intent_for_request(
+                            Uuid::new_v4(),
+                            "call",
+                            &params.name,
+                            params.arguments.clone(),
+                            &input_line,
+                        );
+                        intent.tool_name = Some(params.name.clone());
+                        let entry = self
+                            .schema_audit(&intent)
+                            .persist(self.audit_entry(
+                                &intent,
+                                "deny",
+                                Some("tool_schema_pin"),
+                                None,
+                            ))
+                            .await?;
+                        if request.id.is_some() {
+                            self.write_error(
+                                &output,
+                                response_id(&request),
+                                -32001,
+                                "tool name cannot change after schema verification",
+                                Some(json!({"rule_id":"tool_schema_pin","request_id":entry.request_id.to_string()})),
+                            )
+                            .await?;
                         }
+                        continue;
                     }
                     if !self
                         .enforce_schema_call(
