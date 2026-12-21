@@ -281,14 +281,21 @@ gateway = "<64 hexadecimal Ed25519 public-key characters>"
 The signature covers
 `deadbolt-risk-signal-v1` + NUL + canonical JSON containing `key_id`,
 `request_digest`, UTC `expires_at`, UUID `nonce`, and the sorted `signals` map.
+An optional UTC `issued_at` is included in the signed JSON when present; legacy
+envelopes without it retain their original signing bytes.
 HTTP binds `request_digest` to its canonical method/URI/body digest. MCP
 canonicalizes the parsed request after removing the envelope's `signature` and
 `request_digest` members; this leaves the signals and nonce bound to the request
-without a circular hash. Envelopes outside the 60-second clock-skew window,
-untrusted keys, invalid signatures, malformed envelopes, missing required
+without a circular hash. Envelopes expire exactly when `now >= expires_at`;
+only `issued_at` may be up to 60 seconds in the future. Untrusted keys, invalid
+signatures, malformed envelopes, missing required
 envelopes, and reused nonces fail closed before Rego and forwarding. The
 in-memory nonce cache is TTL-pruned and capped at 10,000 entries; an optional
-JSONL journal preserves consumed nonces across verifier restarts. Only verified
+JSONL journal preserves consumed nonces across verifier restarts. Each verifier
+locks the journal file exclusively across its reread, replay check, and
+durable append, coordinating independent processes that share the same file.
+All writers must honor the advisory lock, and replacing or deleting the journal
+while verifiers are running is unsupported. Only verified
 signals reach `input.risk_signals`; the audit chain stores status, key ID, and
 the signed-envelope digest, never raw signatures or signal values.
 

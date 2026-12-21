@@ -1673,6 +1673,7 @@ fn signed_mcp_request(
     let mut envelope = RiskSignalEnvelope {
         key_id: "gateway".to_owned(),
         request_digest: String::new(),
+        issued_at: Some(chrono::Utc::now()),
         expires_at,
         nonce,
         signals,

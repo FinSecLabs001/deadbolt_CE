@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    fs::{self, OpenOptions},
-    io::Write,
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -24,6 +24,8 @@ const MAX_NONCES: usize = 10_000;
 pub struct RiskSignalEnvelope {
     pub key_id: String,
     pub request_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
     pub nonce: Uuid,
     pub signals: BTreeMap<String, Value>,
@@ -32,13 +34,17 @@ pub struct RiskSignalEnvelope {
 
 impl RiskSignalEnvelope {
     pub fn signing_bytes(&self) -> Result<Vec<u8>, DeadboltError> {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "key_id": self.key_id,
             "request_digest": self.request_digest,
             "expires_at": self.expires_at.to_rfc3339_opts(SecondsFormat::Nanos, true),
             "nonce": self.nonce,
             "signals": self.signals,
         });
+        if let Some(issued_at) = self.issued_at {
+            payload["issued_at"] =
+                Value::String(issued_at.to_rfc3339_opts(SecondsFormat::Nanos, true));
+        }
         let payload = serde_json::to_vec(&payload).map_err(|error| {
             DeadboltError::RiskSignalVerification(format!(
                 "could not serialize signed envelope: {error}"
@@ -94,7 +100,18 @@ impl RiskSignalVerifier {
         }
         let mut consumed = BTreeMap::new();
         if let Some(path) = journal.as_deref() {
-            load_journal(path, &mut consumed)?;
+            match OpenOptions::new().read(true).append(true).open(path) {
+                Ok(file) => {
+                    let mut file = lock_journal(file)?;
+                    load_journal(&mut file, &mut consumed, Utc::now())?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(DeadboltError::RiskSignalVerification(format!(
+                        "could not open nonce journal: {error}"
+                    )));
+                }
+            }
         }
         Ok(Self {
             keys: Arc::new(keys),
@@ -118,11 +135,16 @@ impl RiskSignalVerifier {
                 "risk-signal nonce must be a non-nil UUIDv4".to_owned(),
             ));
         }
-        let earliest = now - Duration::seconds(MAX_CLOCK_SKEW_SECONDS);
-        let latest = now + Duration::seconds(MAX_CLOCK_SKEW_SECONDS);
-        if envelope.expires_at < earliest || envelope.expires_at > latest {
+        if now >= envelope.expires_at {
             return Err(DeadboltError::RiskSignalVerification(
-                "risk-signal envelope is expired or outside the clock-skew window".to_owned(),
+                "risk-signal envelope is expired".to_owned(),
+            ));
+        }
+        if envelope.issued_at.is_some_and(|issued_at| {
+            issued_at.signed_duration_since(now) > Duration::seconds(MAX_CLOCK_SKEW_SECONDS)
+        }) {
+            return Err(DeadboltError::RiskSignalVerification(
+                "risk-signal envelope was issued too far in the future".to_owned(),
             ));
         }
         let key = self.keys.get(&envelope.key_id).ok_or_else(|| {
@@ -144,7 +166,14 @@ impl RiskSignalVerifier {
                 "risk-signal nonce cache is unavailable".to_owned(),
             )
         })?;
-        cache.consumed.retain(|_, expiry| *expiry >= earliest);
+        cache.consumed.retain(|_, expiry| *expiry > now);
+        let mut journal = match &cache.journal {
+            Some(path) => Some(open_locked_journal(path)?),
+            None => None,
+        };
+        if let Some(file) = &mut journal {
+            load_journal(file, &mut cache.consumed, now)?;
+        }
         if cache.consumed.contains_key(&envelope.nonce) {
             return Err(DeadboltError::RiskSignalVerification(
                 "risk-signal nonce was already consumed".to_owned(),
@@ -159,8 +188,8 @@ impl RiskSignalVerifier {
             nonce: envelope.nonce,
             expires_at: envelope.expires_at,
         };
-        if let Some(path) = &cache.journal {
-            append_journal(path, &entry)?;
+        if let Some(file) = &mut journal {
+            append_journal(file, &entry)?;
         }
         cache.consumed.insert(entry.nonce, entry.expires_at);
 
@@ -178,20 +207,42 @@ impl RiskSignalVerifier {
     }
 }
 
+fn open_locked_journal(path: &Path) -> Result<File, DeadboltError> {
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| {
+            DeadboltError::RiskSignalVerification(format!("could not open nonce journal: {error}"))
+        })?;
+    lock_journal(file)
+}
+
+fn lock_journal(file: File) -> Result<File, DeadboltError> {
+    file.lock().map_err(|error| {
+        DeadboltError::RiskSignalVerification(format!("could not lock nonce journal: {error}"))
+    })?;
+    Ok(file)
+}
+
 fn load_journal(
-    path: &Path,
+    file: &mut File,
     consumed: &mut BTreeMap<Uuid, DateTime<Utc>>,
+    now: DateTime<Utc>,
 ) -> Result<(), DeadboltError> {
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(DeadboltError::RiskSignalVerification(format!(
-                "could not read nonce journal: {error}"
-            )));
-        }
-    };
-    let cutoff = Utc::now() - Duration::seconds(MAX_CLOCK_SKEW_SECONDS);
+    file.seek(SeekFrom::Start(0)).map_err(|error| {
+        DeadboltError::RiskSignalVerification(format!("could not seek nonce journal: {error}"))
+    })?;
+    let mut content = String::new();
+    file.read_to_string(&mut content).map_err(|error| {
+        DeadboltError::RiskSignalVerification(format!("could not read nonce journal: {error}"))
+    })?;
+    if !content.is_empty() && !content.ends_with('\n') {
+        return Err(DeadboltError::RiskSignalVerification(
+            "incomplete nonce journal entry".to_owned(),
+        ));
+    }
     for (index, line) in content.lines().enumerate() {
         let entry: JournalEntry = serde_json::from_str(line).map_err(|error| {
             DeadboltError::RiskSignalVerification(format!(
@@ -199,8 +250,11 @@ fn load_journal(
                 index + 1
             ))
         })?;
-        if entry.expires_at >= cutoff {
-            consumed.insert(entry.nonce, entry.expires_at);
+        if entry.expires_at > now {
+            consumed
+                .entry(entry.nonce)
+                .and_modify(|expiry| *expiry = (*expiry).max(entry.expires_at))
+                .or_insert(entry.expires_at);
         }
     }
     if consumed.len() > MAX_NONCES {
@@ -211,20 +265,14 @@ fn load_journal(
     Ok(())
 }
 
-fn append_journal(path: &Path, entry: &JournalEntry) -> Result<(), DeadboltError> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|error| {
-            DeadboltError::RiskSignalVerification(format!("could not open nonce journal: {error}"))
-        })?;
-    serde_json::to_writer(&mut file, entry).map_err(|error| {
+fn append_journal(file: &mut File, entry: &JournalEntry) -> Result<(), DeadboltError> {
+    let mut bytes = serde_json::to_vec(entry).map_err(|error| {
         DeadboltError::RiskSignalVerification(format!(
             "could not serialize nonce journal entry: {error}"
         ))
     })?;
-    file.write_all(b"\n")
+    bytes.push(b'\n');
+    file.write_all(&bytes)
         .and_then(|_| file.sync_all())
         .map_err(|error| {
             DeadboltError::RiskSignalVerification(format!(
@@ -235,7 +283,7 @@ fn append_journal(path: &Path, entry: &JournalEntry) -> Result<(), DeadboltError
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, sync::Barrier};
 
     use chrono::{Duration, Utc};
     use ed25519_dalek::SigningKey;
@@ -262,6 +310,7 @@ mod tests {
         let mut envelope = RiskSignalEnvelope {
             key_id: "gateway".to_owned(),
             request_digest: digest.to_owned(),
+            issued_at: None,
             expires_at,
             nonce: Uuid::new_v4(),
             signals: BTreeMap::from([("risk_score".to_owned(), json!(0.9))]),
@@ -316,6 +365,109 @@ mod tests {
             Some(journal),
         )?;
         assert!(second.verify(&envelope, "digest", Utc::now()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_exact_expiry_and_signed_issued_at_skew() -> Result<(), Box<dyn std::error::Error>> {
+        let (key, verifier) = setup()?;
+        let now = Utc::now();
+        let at_expiry = envelope(&key, "digest", now)?;
+        assert!(verifier.verify(&at_expiry, "digest", now).is_err());
+        let recently_expired = envelope(&key, "digest", now - Duration::nanoseconds(1))?;
+        assert!(verifier.verify(&recently_expired, "digest", now).is_err());
+        let just_valid = envelope(&key, "digest", now + Duration::nanoseconds(1))?;
+        verifier.verify(&just_valid, "digest", now)?;
+
+        let legacy = envelope(&key, "digest", now + Duration::hours(1))?;
+        assert!(
+            !serde_json::to_value(&legacy)?
+                .as_object()
+                .ok_or("invalid envelope")?
+                .contains_key("issued_at")
+        );
+        let parsed: RiskSignalEnvelope = serde_json::from_value(serde_json::to_value(&legacy)?)?;
+        verifier.verify(&parsed, "digest", now)?;
+
+        let mut at_skew = envelope(&key, "digest", now + Duration::hours(1))?;
+        at_skew.issued_at = Some(now + Duration::seconds(60));
+        at_skew.sign(&key)?;
+        let mut tampered = at_skew.clone();
+        tampered.issued_at = Some(now);
+        assert!(verifier.verify(&tampered, "digest", now).is_err());
+        verifier.verify(&at_skew, "digest", now)?;
+
+        let mut future = envelope(&key, "digest", now + Duration::hours(1))?;
+        future.issued_at = Some(now + Duration::seconds(60) + Duration::nanoseconds(1));
+        future.sign(&key)?;
+        assert!(verifier.verify(&future, "digest", now).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn independently_opened_verifiers_atomically_consume_journal_nonces()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (key, _) = setup()?;
+        let directory = tempfile::tempdir()?;
+        let journal = directory.path().join("nonces.jsonl");
+        let first = RiskSignalVerifier::new(
+            [("gateway".to_owned(), key.verifying_key())].into(),
+            Some(journal.clone()),
+        )?;
+        let second = RiskSignalVerifier::new(
+            [("gateway".to_owned(), key.verifying_key())].into(),
+            Some(journal.clone()),
+        )?;
+        assert!(!journal.exists());
+
+        for _ in 0..16 {
+            let now = Utc::now();
+            let envelope = envelope(&key, "digest", now + Duration::seconds(30))?;
+            let barrier = Barrier::new(2);
+            let first = &first;
+            let second = &second;
+            let (left, right) = std::thread::scope(|scope| {
+                let run = |verifier: &RiskSignalVerifier| {
+                    barrier.wait();
+                    verifier.verify(&envelope, "digest", now)
+                };
+                let left = scope.spawn(move || run(first));
+                let right = scope.spawn(move || run(second));
+                (left.join(), right.join())
+            });
+            let left = left.map_err(|_| "first verifier thread panicked")?;
+            let right = right.map_err(|_| "second verifier thread panicked")?;
+            assert_ne!(left.is_ok(), right.is_ok());
+            let error = match (left, right) {
+                (Err(error), Ok(_)) | (Ok(_), Err(error)) => error,
+                _ => return Err("unexpected verifier outcomes".into()),
+            };
+            assert!(error.to_string().contains("nonce was already consumed"));
+        }
+        assert_eq!(std::fs::read_to_string(journal)?.lines().count(), 16);
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_nonce_journal_fails_closed() -> Result<(), Box<dyn std::error::Error>> {
+        let (key, _) = setup()?;
+        let directory = tempfile::tempdir()?;
+        let journal = directory.path().join("nonces.jsonl");
+        let verifier = RiskSignalVerifier::new(
+            [("gateway".to_owned(), key.verifying_key())].into(),
+            Some(journal.clone()),
+        )?;
+        std::fs::write(&journal, b"{\"nonce\":")?;
+        let now = Utc::now();
+        assert!(
+            verifier
+                .verify(
+                    &envelope(&key, "digest", now + Duration::seconds(30))?,
+                    "digest",
+                    now,
+                )
+                .is_err()
+        );
         Ok(())
     }
 }

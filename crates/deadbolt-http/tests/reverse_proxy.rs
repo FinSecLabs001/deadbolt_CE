@@ -235,6 +235,7 @@ fn signed_http_risk_header(
     let mut envelope = RiskSignalEnvelope {
         key_id: "gateway".to_owned(),
         request_digest: request_digest.to_owned(),
+        issued_at: None,
         expires_at,
         nonce,
         signals: [("allow".to_owned(), json!(allow))].into(),
