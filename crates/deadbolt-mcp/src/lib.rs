@@ -5,4 +5,4 @@ pub use protocol::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpOperation, ResourceReadParams,
     ToolsCallParams,
 };
-pub use proxy::McpStdioProxy;
+pub use proxy::{McpStdioProxy, ToolSchemaPinContext, ToolSchemaPinStatus};

@@ -394,15 +394,30 @@ For each successful `tools/list` response, the stdio proxy hashes each tool's
 `inputSchema` as compact JSON with object keys sorted recursively and arrays
 kept in order (this is not RFC 8785 canonicalization). It pins the lowercase
 SHA-256 digest by tool name for the live connection, and also in the active
-`LineageSession` when lineage is enabled. `with_tool_schema_verifier` exposes
-each name and digest to downstream editions; a callback error rejects the
-response. A changed or rejected schema quarantines that tool for the remaining
-connection, and a malformed list quarantines all tools. Rejections are audited,
-including subsequent denied calls; calls are denied while any list response is
-outstanding. Calls before discovery remain allowed for compatibility. Only
-advertised input schemas are covered, not descriptions, output schemas, or
-unannounced server-side changes. Pins and quarantines are in memory and are not
-carried in session handoff tokens or across connections.
+`LineageSession` when lineage is enabled. The optional
+`with_tool_schema_pin_callback` receives the session ID (absent without
+lineage), tool name, prior approved digest, observed digest and pre-callback
+status (`New`, `Matched`, `Mismatch` or `Quarantined`); an error rejects the
+response. The existing `with_tool_schema_verifier` callback remains available.
+Pins are committed only when the entire list passes. A changed or rejected
+schema quarantines that tool for the remaining connection, and a malformed
+list quarantines all tools. Rejections are audited, including subsequent denied
+calls; calls and handoffs are denied while any list response is outstanding.
+
+`with_required_tool_schema_pins(true)` denies and audits unpinned tool calls,
+including calls redirected by a request mutator. It defaults to false for CE
+compatibility. Without lineage the pin scope is the stdio connection. With
+lineage, signed handoff tokens carry the session's pins, and response tokens are
+issued after response inspection. A token that would discard pins already known
+to the current live session is rejected. Empty pin maps are omitted from signed
+claims for compatibility with earlier tokens.
+
+Only advertised input schemas are covered, not descriptions, output schemas, or
+unannounced server-side changes. Quarantine is connection-local and is not
+carried by handoff tokens. Tokens are snapshots: independent connections can
+still resume an older, unconsumed token until it expires, and a restored pin does
+not attest that a new child currently serves that schema. Cross-node rollback
+prevention and revalidation on handoff require external coordination.
 
 ### C. HTTP request, SSRF/policy checks, upstream, and audit
 

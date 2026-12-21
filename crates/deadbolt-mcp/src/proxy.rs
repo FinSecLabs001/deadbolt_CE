@@ -92,6 +92,26 @@ type ChildStartupVerifier = Box<
 >;
 
 type ToolSchemaVerifier = Arc<dyn Fn(&str, &str) -> Result<(), DeadboltError> + Send + Sync>;
+type ToolSchemaPinCallback =
+    Arc<dyn Fn(&ToolSchemaPinContext) -> Result<(), DeadboltError> + Send + Sync>;
+
+/// Pin state before the callback decides whether to accept the observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ToolSchemaPinStatus {
+    New,
+    Matched,
+    Mismatch,
+    Quarantined,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ToolSchemaPinContext {
+    pub session_id: Option<Uuid>,
+    pub tool_name: String,
+    pub approved_sha256: Option<String>,
+    pub observed_sha256: String,
+    pub status: ToolSchemaPinStatus,
+}
 
 #[derive(Default)]
 struct SchemaState {
@@ -126,6 +146,8 @@ pub struct McpStdioProxy {
     risk_signal_verifier: Option<Arc<RiskSignalVerifier>>,
     risk_signals_required: bool,
     tool_schema_verifier: Option<ToolSchemaVerifier>,
+    tool_schema_pin_callback: Option<ToolSchemaPinCallback>,
+    require_pinned_tool_schemas: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -168,6 +190,8 @@ impl McpStdioProxy {
             risk_signal_verifier: None,
             risk_signals_required: false,
             tool_schema_verifier: None,
+            tool_schema_pin_callback: None,
+            require_pinned_tool_schemas: false,
         }
     }
 
@@ -209,6 +233,21 @@ impl McpStdioProxy {
         F: Fn(&str, &str) -> Result<(), DeadboltError> + Send + Sync + 'static,
     {
         self.tool_schema_verifier = Some(Arc::new(verifier));
+        self
+    }
+
+    /// Require a session pin before forwarding a tool call.
+    pub fn with_required_tool_schema_pins(mut self, required: bool) -> Self {
+        self.require_pinned_tool_schemas = required;
+        self
+    }
+
+    /// Inspect session and pin state before accepting each tool schema.
+    pub fn with_tool_schema_pin_callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(&ToolSchemaPinContext) -> Result<(), DeadboltError> + Send + Sync + 'static,
+    {
+        self.tool_schema_pin_callback = Some(Arc::new(callback));
         self
     }
 
@@ -345,11 +384,14 @@ impl McpStdioProxy {
 
         let output = Arc::new(Mutex::new(parent_output));
         let relay_output = Arc::clone(&output);
-        let pending_tokens = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
+        let pending_tokens = Arc::new(Mutex::new(
+            HashMap::<String, Arc<Mutex<LineageSession>>>::new(),
+        ));
         let relay_tokens = Arc::clone(&pending_tokens);
         let schema_state = Arc::new(Mutex::new(SchemaState::default()));
         let relay_schemas = Arc::clone(&schema_state);
         let schema_verifier = self.tool_schema_verifier.clone();
+        let schema_callback = self.tool_schema_pin_callback.clone();
         let relay_signer = self.node_signer.clone();
         let mut relay_task = tokio::spawn(async move {
             relay_child_stdout(
@@ -359,6 +401,7 @@ impl McpStdioProxy {
                 relay_signer,
                 relay_schemas,
                 schema_verifier,
+                schema_callback,
             )
             .await
         });
@@ -481,6 +524,67 @@ impl McpStdioProxy {
                     }
                     None => None,
                 };
+                if token.is_some() && !schema_state.lock().await.pending.is_empty() {
+                    if let Some(session) = &current_session {
+                        self.active_lineage = Some(session.clone());
+                        self.audit_sink = Arc::new(SessionAuditSink {
+                            signer: signer.clone(),
+                            base: base_audit.clone(),
+                            session: session.clone(),
+                        });
+                    }
+                    let intent = intent_for_request(
+                        Uuid::new_v4(),
+                        &request.method,
+                        &request.method,
+                        request.params.clone(),
+                        &input_line,
+                    );
+                    self.deny_request(
+                        &request,
+                        &intent,
+                        "tool_schema_pin",
+                        "session handoff is blocked while schema verification is pending"
+                            .to_owned(),
+                        None,
+                        &output,
+                    )
+                    .await?;
+                    continue;
+                }
+                if let (Some(token), Some(existing)) = (&token, &current_session) {
+                    let session = existing.lock().await;
+                    let loses_pins = token.session_id == session.session_id
+                        && session.pinned_tool_schemas().iter().any(|(name, digest)| {
+                            token.pinned_tool_schemas.get(name) != Some(digest)
+                        });
+                    drop(session);
+                    if loses_pins {
+                        self.active_lineage = Some(existing.clone());
+                        self.audit_sink = Arc::new(SessionAuditSink {
+                            signer: signer.clone(),
+                            base: base_audit.clone(),
+                            session: existing.clone(),
+                        });
+                        let intent = intent_for_request(
+                            Uuid::new_v4(),
+                            &request.method,
+                            &request.method,
+                            request.params.clone(),
+                            &input_line,
+                        );
+                        self.deny_request(
+                            &request,
+                            &intent,
+                            "tool_schema_pin",
+                            "session token would discard tool schema pins".to_owned(),
+                            None,
+                            &output,
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
                 if token.is_some() || current_session.is_none() {
                     match signer.begin(token, base_audit.as_ref(), "mcp").await {
                         Ok(session) => current_session = Some(Arc::new(Mutex::new(session))),
@@ -550,11 +654,7 @@ impl McpStdioProxy {
                     .sanitize_mcp_call(&mut request.params)
                     .await?;
                 if let Ok(McpOperation::ToolCall(params)) = request.operation() {
-                    let state = schema_state.lock().await;
-                    let denied = state.compromised
-                        || !state.pending.is_empty()
-                        || state.blocked.contains(&params.name);
-                    drop(state);
+                    let denied = self.schema_call_denied(&schema_state, &params.name).await;
                     if denied {
                         let mut intent = intent_for_request(
                             Uuid::new_v4(),
@@ -630,11 +730,7 @@ impl McpStdioProxy {
                             ));
                         }
                     };
-                    let state = schema_state.lock().await;
-                    let denied = state.compromised
-                        || !state.pending.is_empty()
-                        || state.blocked.contains(&params.name);
-                    drop(state);
+                    let denied = self.schema_call_denied(&schema_state, &params.name).await;
                     if denied {
                         let mut intent = intent_for_request(
                             Uuid::new_v4(),
@@ -686,18 +782,13 @@ impl McpStdioProxy {
                         meta.remove("deadbolt_session_token");
                     }
                     if let Some(id) = &request.id {
-                        let signer = self.node_signer.as_ref().ok_or_else(|| {
-                            DeadboltError::McpProxy("session signer unavailable".to_owned())
-                        })?;
-                        let token = serde_json::to_value(signer.issue(&*session.lock().await)?)
-                            .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
                         let mut pending = pending_tokens.lock().await;
                         if pending.len() >= 10_000 || pending.contains_key(&id.to_string()) {
                             return Err(DeadboltError::McpProtocol(
                                 "too many pending requests or duplicate request ID".to_owned(),
                             ));
                         }
-                        pending.insert(id.to_string(), token);
+                        pending.insert(id.to_string(), session.clone());
                     }
                 }
                 if request.method == "tools/list"
@@ -770,6 +861,21 @@ impl McpStdioProxy {
         Ok(())
     }
 
+    async fn schema_call_denied(&self, schema_state: &Mutex<SchemaState>, tool: &str) -> bool {
+        let state = schema_state.lock().await;
+        if state.compromised || !state.pending.is_empty() || state.blocked.contains(tool) {
+            return true;
+        }
+        if !self.require_pinned_tool_schemas {
+            return false;
+        }
+        if let Some(session) = &self.active_lineage {
+            session.lock().await.pinned_schema_hash(tool).is_none()
+        } else {
+            !state.pins.contains_key(tool)
+        }
+    }
+
     async fn handle_request<W>(
         &self,
         request: &JsonRpcRequest,
@@ -791,6 +897,7 @@ impl McpStdioProxy {
                     .await?;
                 Ok(Some(None))
             }
+
             Ok(McpOperation::ToolCall(params)) => {
                 if let Some(quota) = &self.quota
                     && let Err(error) = quota.record_tool_call()
@@ -1142,10 +1249,11 @@ impl McpStdioProxy {
 async fn relay_child_stdout<W>(
     child_stdout: tokio::process::ChildStdout,
     parent_output: Arc<Mutex<W>>,
-    pending_tokens: Arc<Mutex<HashMap<String, Value>>>,
+    pending_tokens: Arc<Mutex<HashMap<String, Arc<Mutex<LineageSession>>>>>,
     signer: Option<Arc<NodeSigner>>,
     schema_state: Arc<Mutex<SchemaState>>,
     schema_verifier: Option<ToolSchemaVerifier>,
+    schema_callback: Option<ToolSchemaPinCallback>,
 ) -> Result<(), DeadboltError>
 where
     W: AsyncWrite + Unpin + Send,
@@ -1174,7 +1282,6 @@ where
                     .clone();
                 let mut state = schema_state.lock().await;
                 state.inflight.remove(&id.to_string());
-                let mut replacement_token = None;
                 if let Some(pending) = state.pending.remove(&id.to_string())
                     && frame.get("result").is_some()
                     && inspect_tool_schemas(
@@ -1182,17 +1289,12 @@ where
                         &mut state,
                         pending.session.as_ref(),
                         schema_verifier.as_ref(),
+                        schema_callback.as_ref(),
                     )
                     .await
                     .is_err()
                 {
                     pending.audit.record(pending.entry).await?;
-                    if let (Some(signer), Some(session)) = (&signer, &pending.session) {
-                        replacement_token = Some(
-                            serde_json::to_value(signer.issue(&*session.lock().await)?)
-                                .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?,
-                        );
-                    }
                     frame = serde_json::to_value(JsonRpcResponse::error(
                         id.clone(),
                         -32001,
@@ -1202,8 +1304,8 @@ where
                     .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
                 }
                 drop(state);
-                if signer.is_some() {
-                    let original_token = pending_tokens
+                if let Some(signer) = &signer {
+                    let session = pending_tokens
                         .lock()
                         .await
                         .remove(&id.to_string())
@@ -1212,7 +1314,9 @@ where
                                 "child response has no matching session".to_owned(),
                             )
                         })?;
-                    attach_response_token(&mut frame, replacement_token.unwrap_or(original_token))?;
+                    let token = serde_json::to_value(signer.issue(&*session.lock().await)?)
+                        .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
+                    attach_response_token(&mut frame, token)?;
                 }
                 line = serde_json::to_vec(&frame)
                     .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
@@ -1234,6 +1338,7 @@ async fn inspect_tool_schemas(
     state: &mut SchemaState,
     session: Option<&Arc<Mutex<LineageSession>>>,
     verifier: Option<&ToolSchemaVerifier>,
+    callback: Option<&ToolSchemaPinCallback>,
 ) -> Result<(), DeadboltError> {
     let tools = frame.pointer("/result/tools").and_then(Value::as_array);
     let Some(tools) = tools else {
@@ -1270,23 +1375,47 @@ async fn inspect_tool_schemas(
         }
     }
     let mut rejected = false;
-    for (name, digest) in schemas {
-        let changed = state.pins.get(&name).is_some_and(|pin| pin != &digest);
-        let callback_rejected = verifier.is_some_and(|callback| callback(&name, &digest).is_err());
-        let lineage_rejected = if let Some(session) = session {
-            session
-                .lock()
-                .await
-                .pin_tool_schema(&name, &digest)
-                .is_err()
+    let mut lineage = if let Some(session) = session {
+        Some(session.lock().await)
+    } else {
+        None
+    };
+    for (name, digest) in &schemas {
+        let lineage_pin = lineage
+            .as_ref()
+            .and_then(|session| session.pinned_schema_hash(name));
+        let connection_pin = state.pins.get(name).map(String::as_str);
+        let session_pin = if lineage.is_some() {
+            lineage_pin
         } else {
-            false
+            connection_pin
         };
-        if changed || callback_rejected || lineage_rejected || state.blocked.contains(&name) {
-            state.blocked.insert(name);
-            rejected = true;
+        let approved = session_pin.or_else(|| connection_pin.filter(|pin| *pin != digest.as_str()));
+        let changed = [lineage_pin, connection_pin]
+            .into_iter()
+            .flatten()
+            .any(|pin| pin != digest);
+        let status = if state.blocked.contains(name) {
+            ToolSchemaPinStatus::Quarantined
+        } else if changed {
+            ToolSchemaPinStatus::Mismatch
+        } else if session_pin.is_some() {
+            ToolSchemaPinStatus::Matched
         } else {
-            state.pins.entry(name).or_insert(digest);
+            ToolSchemaPinStatus::New
+        };
+        let context = ToolSchemaPinContext {
+            session_id: lineage.as_ref().map(|session| session.session_id),
+            tool_name: name.clone(),
+            approved_sha256: approved.map(str::to_owned),
+            observed_sha256: digest.clone(),
+            status,
+        };
+        let verifier_rejected = verifier.is_some_and(|verifier| verifier(name, digest).is_err());
+        let callback_rejected = callback.is_some_and(|callback| callback(&context).is_err());
+        if changed || verifier_rejected || callback_rejected || state.blocked.contains(name) {
+            state.blocked.insert(name.clone());
+            rejected = true;
         }
     }
     if rejected {
@@ -1294,6 +1423,12 @@ async fn inspect_tool_schemas(
             "tool schema verification failed".to_owned(),
         ))
     } else {
+        for (name, digest) in schemas {
+            if let Some(session) = lineage.as_mut() {
+                session.pin_tool_schema(&name, &digest)?;
+            }
+            state.pins.entry(name).or_insert(digest);
+        }
         Ok(())
     }
 }
@@ -1816,19 +1951,19 @@ mod tests {
         let frame = json!({"result":{"tools":[{"name":"tool","inputSchema":{"type":"object"}}]}});
         let mut state = SchemaState::default();
         assert!(
-            inspect_tool_schemas(&frame, &mut state, None, Some(&verifier))
+            inspect_tool_schemas(&frame, &mut state, None, Some(&verifier), None)
                 .await
                 .is_err()
         );
         assert!(state.blocked.contains("tool"));
         assert!(
-            inspect_tool_schemas(&frame, &mut state, None, None)
+            inspect_tool_schemas(&frame, &mut state, None, None, None)
                 .await
                 .is_err()
         );
         let malformed = json!({"result":{"tools":[{"name":"other"}]}});
         assert!(
-            inspect_tool_schemas(&malformed, &mut state, None, None)
+            inspect_tool_schemas(&malformed, &mut state, None, None, None)
                 .await
                 .is_err()
         );
@@ -1839,11 +1974,31 @@ mod tests {
             {"name":"same","inputSchema":{}}
         ]}});
         assert!(
-            inspect_tool_schemas(&duplicate, &mut duplicate_state, None, None)
+            inspect_tool_schemas(&duplicate, &mut duplicate_state, None, None, None)
                 .await
                 .is_err()
         );
         assert!(duplicate_state.compromised);
+
+        let verifier: ToolSchemaVerifier = Arc::new(|name, _| {
+            if name == "rejected" {
+                Err(DeadboltError::McpProtocol("rejected".to_owned()))
+            } else {
+                Ok(())
+            }
+        });
+        let mut state = SchemaState::default();
+        let mixed = json!({"result":{"tools":[
+            {"name":"accepted","inputSchema":{}},
+            {"name":"rejected","inputSchema":{}}
+        ]}});
+        assert!(
+            inspect_tool_schemas(&mixed, &mut state, None, Some(&verifier), None)
+                .await
+                .is_err()
+        );
+        assert!(state.pins.is_empty());
+        assert!(state.blocked.contains("rejected"));
     }
 
     #[test]

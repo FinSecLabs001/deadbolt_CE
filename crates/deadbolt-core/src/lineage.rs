@@ -67,6 +67,10 @@ impl LineageSession {
     pub fn pinned_schema_hash(&self, tool_name: &str) -> Option<&str> {
         self.pinned_tool_schemas.get(tool_name).map(String::as_str)
     }
+
+    pub fn pinned_tool_schemas(&self) -> &BTreeMap<String, String> {
+        &self.pinned_tool_schemas
+    }
 }
 
 impl NodeSigner {
@@ -139,7 +143,7 @@ impl NodeSigner {
                 agent_id: token.agent_id,
                 sequence: token.last_session_seq,
                 hash: token.last_event_hash,
-                pinned_tool_schemas: BTreeMap::new(),
+                pinned_tool_schemas: token.pinned_tool_schemas,
             };
             let action = if migrating {
                 "SESSION_MIGRATED"
@@ -200,6 +204,7 @@ impl NodeSigner {
             agent_id: session.agent_id.clone(),
             last_session_seq: session.sequence,
             last_event_hash: session.hash.clone(),
+            pinned_tool_schemas: session.pinned_tool_schemas.clone(),
             source_node_id: self.node_id.clone(),
             target_node_id: None,
             issued_at: now,
@@ -255,6 +260,8 @@ pub struct SessionHandoffToken {
     pub agent_id: String,
     pub last_session_seq: u64,
     pub last_event_hash: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pinned_tool_schemas: BTreeMap<String, String>,
     pub source_node_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_node_id: Option<String>,
@@ -270,6 +277,8 @@ struct SignedClaims<'a> {
     agent_id: &'a str,
     last_session_seq: u64,
     last_event_hash: &'a str,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pinned_tool_schemas: &'a BTreeMap<String, String>,
     source_node_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     target_node_id: Option<&'a str>,
@@ -290,6 +299,7 @@ impl SessionHandoffToken {
             agent_id: &self.agent_id,
             last_session_seq: self.last_session_seq,
             last_event_hash: &self.last_event_hash,
+            pinned_tool_schemas: &self.pinned_tool_schemas,
             source_node_id: &self.source_node_id,
             target_node_id: self.target_node_id.as_deref(),
             issued_at: self.issued_at,
@@ -366,6 +376,15 @@ impl HandoffVerifier {
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
         {
             return Err(invalid("last event hash must be lowercase SHA-256 hex"));
+        }
+        if token.pinned_tool_schemas.iter().any(|(name, digest)| {
+            name.trim().is_empty()
+                || digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        }) {
+            return Err(invalid("invalid tool schema pin"));
         }
         if token.issued_at > now
             || now > token.expires_at
@@ -483,13 +502,43 @@ mod tests {
         let log_b = b.join("audit.jsonl");
         let sink_a = JsonlHashChainSink::open(&log_a).await?;
         let sink_b = JsonlHashChainSink::open(&log_b).await?;
-        let session = signer_a.begin(None, &sink_a, "http").await?;
+        let mut session = signer_a.begin(None, &sink_a, "http").await?;
+        let digest = "a".repeat(64);
+        session.pin_tool_schema("read_file", &digest)?;
         let inventory_signer = NodeSigner::for_inventory("inventory".to_owned(), ka.clone())?;
         assert!(inventory_signer.begin(None, &sink_a, "http").await.is_err());
         assert!(inventory_signer.issue(&session).is_err());
         let token = signer_a.issue(&session)?;
+        assert_eq!(token.pinned_tool_schemas.get("read_file"), Some(&digest));
+        let mut tampered = token.clone();
+        tampered
+            .pinned_tool_schemas
+            .insert("read_file".into(), "b".repeat(64));
+        assert!(
+            signer_b
+                .begin(Some(tampered), &sink_b, "http")
+                .await
+                .is_err()
+        );
+        let mut removed = token.clone();
+        removed.pinned_tool_schemas.clear();
+        assert!(
+            signer_b
+                .begin(Some(removed), &sink_b, "http")
+                .await
+                .is_err()
+        );
         let migrated = signer_b.begin(Some(token.clone()), &sink_b, "http").await?;
         assert_eq!(migrated.session_id, session.session_id);
+        assert_eq!(
+            migrated.pinned_schema_hash("read_file"),
+            Some(digest.as_str())
+        );
+        assert!(
+            migrated
+                .verify_tool_schema("read_file", &"b".repeat(64))
+                .is_err()
+        );
         assert!(matches!(
             signer_b.begin(Some(token), &sink_b, "http").await,
             Err(DeadboltError::HandoffReplayDetected(_))
@@ -536,6 +585,7 @@ mod tests {
             agent_id: "agent".to_owned(),
             last_session_seq: 42,
             last_event_hash: "0".repeat(64),
+            pinned_tool_schemas: Default::default(),
             source_node_id: "source".to_owned(),
             target_node_id: Some("destination".to_owned()),
             issued_at: now,
@@ -553,6 +603,19 @@ mod tests {
         tampered.agent_id = "other".to_owned();
         assert!(matches!(
             verifier.verify_at(&tampered, now),
+            Err(DeadboltError::InvalidSessionToken(_))
+        ));
+        let legacy_json = serde_json::to_value(&token)?;
+        assert!(legacy_json.get("pinned_tool_schemas").is_none());
+        let legacy: SessionHandoffToken = serde_json::from_value(legacy_json)?;
+        assert!(legacy.pinned_tool_schemas.is_empty());
+        let mut malformed_pin = token.clone();
+        malformed_pin
+            .pinned_tool_schemas
+            .insert("tool".to_owned(), "not-a-digest".to_owned());
+        malformed_pin.sign(&key)?;
+        assert!(matches!(
+            verifier.verify_at(&malformed_pin, now),
             Err(DeadboltError::InvalidSessionToken(_))
         ));
         assert!(matches!(

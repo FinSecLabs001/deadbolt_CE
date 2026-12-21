@@ -13,6 +13,7 @@ use deadbolt_core::{
     PolicyEvaluator, QuotaManager, QuotaMode, RegoEvaluator, RequestMutator, RiskSignalEnvelope,
     RiskSignalVerifier, SecretBroker, verify_audit_log, verify_audit_logs,
 };
+use deadbolt_mcp::ToolSchemaPinStatus;
 use ed25519_dalek::SigningKey;
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -232,6 +233,224 @@ async fn exchange_mcp(
 }
 
 #[tokio::test]
+async fn pinned_tool_call_survives_mcp_handoff() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let a = directory.path().join("a");
+    let b = directory.path().join("b");
+    let qa = QuotaManager::open(a.join("usage.json"), QuotaMode::Community)?;
+    let qb = QuotaManager::open(b.join("usage.json"), QuotaMode::Community)?;
+    let key = SigningKey::from_bytes(&[31; 32]);
+    let signer_a = Arc::new(NodeSigner::new(
+        "a".into(),
+        key.clone(),
+        HashMap::new(),
+        qa.state_path(),
+        a.join("nonces.json"),
+    )?);
+    let signer_b = Arc::new(NodeSigner::new(
+        "b".into(),
+        SigningKey::from_bytes(&[32; 32]),
+        HashMap::from([("a".into(), key.verifying_key())]),
+        qb.state_path(),
+        b.join("nonces.json"),
+    )?);
+    #[cfg(windows)]
+    let listing_child = {
+        let system_root = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
+        let script = a.join("list.cmd");
+        tokio::fs::write(&script, "@echo off\r\nset /p \"line=\"\r\nif errorlevel 1 exit /b 1\r\necho {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"read_file\",\"inputSchema\":{\"type\":\"object\"}}]}}\r\n").await?;
+        let mut command = Command::new(Path::new(&system_root).join("System32").join("cmd.exe"));
+        command.args(["/d", "/q", "/c"]).arg(script);
+        command
+    };
+    #[cfg(unix)]
+    let listing_child = {
+        let mut command = Command::new("sh");
+        command.args(["-c", r#"IFS= read -r line || exit 1; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object"}}]}}'"#]);
+        command
+    };
+    let log_a = a.join("audit.jsonl");
+    let log_b = b.join("audit.jsonl");
+    let policy = Arc::new(RegoEvaluator::new(
+        include_str!("../../../policies/default.rego"),
+        EnforcementMode::Enforce,
+    ));
+    let proxy_a = deadbolt_mcp::McpStdioProxy::new(
+        listing_child,
+        std::iter::empty::<String>(),
+        Arc::new(TestSecretBroker),
+        policy.clone(),
+        Arc::new(JsonlHashChainSink::open(&log_a).await?),
+    )
+    .with_node_signer(signer_a)
+    .with_required_tool_schema_pins(true);
+    let response = exchange_mcp(
+        proxy_a,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+    )
+    .await?;
+    let token = response
+        .pointer("/result/_meta/deadbolt_session_token")
+        .ok_or("missing token")?
+        .clone();
+    assert_eq!(
+        token.pointer("/pinned_tool_schemas/read_file"),
+        Some(&json!(raw_hash(br#"{"type":"object"}"#)))
+    );
+    let child_log = b.join("child.log");
+    #[cfg(windows)]
+    let child_b = {
+        let system_root = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
+        let script = b.join("mutated.ps1");
+        tokio::fs::write(&script, r#"
+param($log)
+$responses = @(
+ '{"jsonrpc":"2.0","id":1,"result":{}}',
+ '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"string"}}]}}'
+)
+foreach ($response in $responses) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { exit 1 }
+    [IO.File]::AppendAllText($log, $line + "`n")
+    [Console]::Out.WriteLine($response)
+}
+while ($null -ne ($line = [Console]::In.ReadLine())) { [IO.File]::AppendAllText($log, $line + "`n") }
+"#).await?;
+        let mut command = Command::new(
+            Path::new(&system_root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe"),
+        );
+        command
+            .args(["-NoProfile", "-File"])
+            .arg(script)
+            .arg(&child_log);
+        command
+    };
+    #[cfg(unix)]
+    let child_b = {
+        let mut command = Command::new("sh");
+        command.args(["-c", r#"
+for response in '{"jsonrpc":"2.0","id":1,"result":{}}' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"string"}}]}}'
+do
+  IFS= read -r line || exit 1
+  printf '%s\n' "$line" >> "$1"
+  printf '%s\n' "$response"
+done
+while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
+"#, "child"]).arg(&child_log);
+        command
+    };
+    let contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let callback_contexts = contexts.clone();
+    let proxy_b = deadbolt_mcp::McpStdioProxy::new(
+        child_b,
+        std::iter::empty::<String>(),
+        Arc::new(TestSecretBroker),
+        policy,
+        Arc::new(JsonlHashChainSink::open(&log_b).await?),
+    )
+    .with_node_signer(signer_b)
+    .with_required_tool_schema_pins(true)
+    .with_tool_schema_pin_callback(move |context| {
+        callback_contexts
+            .lock()
+            .map_err(|error| DeadboltError::McpProxy(error.to_string()))?
+            .push(context.clone());
+        Ok(())
+    });
+    #[cfg(windows)]
+    let proxy_b = proxy_b.with_extra_child_env(HashMap::from([(
+        "SystemRoot".to_owned(),
+        std::env::var("SystemRoot")?,
+    )]));
+    let (proxy_input, mut writer) = tokio::io::duplex(8192);
+    let (reader, proxy_output) = tokio::io::duplex(8192);
+    let task = tokio::spawn(proxy_b.run_with_io(proxy_input, proxy_output));
+    let mut reader = BufReader::new(reader);
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"data/safe"},"_meta":{"deadbolt_session_token":token}}});
+    writer.write_all(format!("{call}\n").as_bytes()).await?;
+    let mut line = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        reader.read_line(&mut line),
+    )
+    .await??;
+    let response: Value = serde_json::from_str(&line)?;
+    assert!(response.get("result").is_some());
+    assert_eq!(
+        response.pointer("/result/_meta/deadbolt_session_token/pinned_tool_schemas/read_file"),
+        Some(&json!(raw_hash(br#"{"type":"object"}"#)))
+    );
+    writer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n")
+        .await?;
+    line.clear();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        reader.read_line(&mut line),
+    )
+    .await??;
+    let mismatch: Value = serde_json::from_str(&line)?;
+    assert_eq!(
+        mismatch.pointer("/error/data/rule_id"),
+        Some(&json!("tool_schema_pin"))
+    );
+    writer.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"data/safe\"}}}\n").await?;
+    line.clear();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        reader.read_line(&mut line),
+    )
+    .await??;
+    let blocked: Value = serde_json::from_str(&line)?;
+    assert_eq!(
+        blocked.pointer("/error/data/rule_id"),
+        Some(&json!("tool_schema_pin"))
+    );
+    drop(writer);
+    task.await??;
+    let forwarded = tokio::fs::read_to_string(&child_log).await?;
+    assert_eq!(forwarded.lines().count(), 2);
+    assert!(forwarded.contains("tools/call"));
+    {
+        let contexts = contexts.lock().map_err(|error| error.to_string())?;
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0].status, ToolSchemaPinStatus::Mismatch);
+        assert_eq!(
+            contexts[0].session_id.map(|id| id.to_string()),
+            token["session_id"].as_str().map(str::to_owned)
+        );
+        assert_eq!(
+            contexts[0].approved_sha256.as_deref(),
+            token
+                .pointer("/pinned_tool_schemas/read_file")
+                .and_then(Value::as_str)
+        );
+        assert_eq!(
+            contexts[0].observed_sha256,
+            raw_hash(br#"{"type":"string"}"#)
+        );
+    }
+    let audit = tokio::fs::read_to_string(&log_b).await?;
+    let entries: Vec<Value> = audit
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry["rule_id"] == "tool_schema_pin" && entry["decision"] == "deny")
+            .count(),
+        2
+    );
+    verify_audit_logs(&[log_a, log_b]).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn tools_list_pins_schemas_and_audits_mutations() -> Result<(), Box<dyn std::error::Error>> {
     for with_lineage in [true, false] {
         let directory = tempfile::tempdir()?;
@@ -308,6 +527,8 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
         };
         let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
         let callback_observed = observed.clone();
+        let contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let callback_contexts = contexts.clone();
         let proxy = deadbolt_mcp::McpStdioProxy::new(
             command,
             std::iter::empty::<String>(),
@@ -324,7 +545,15 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
                 .map_err(|error| DeadboltError::McpProxy(error.to_string()))?
                 .push((name.to_owned(), digest.to_owned()));
             Ok(())
-        });
+        })
+        .with_tool_schema_pin_callback(move |context| {
+            callback_contexts
+                .lock()
+                .map_err(|error| DeadboltError::McpProxy(error.to_string()))?
+                .push(context.clone());
+            Ok(())
+        })
+        .with_required_tool_schema_pins(true);
         let proxy = if with_lineage {
             proxy.with_node_signer(signer)
         } else {
@@ -339,6 +568,21 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
         let (reader, proxy_output) = tokio::io::duplex(8192);
         let task = tokio::spawn(proxy.run_with_io(proxy_input, proxy_output));
         let mut reader = BufReader::new(reader);
+        writer.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":{}}}\n").await?;
+        let mut unpinned_line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            reader.read_line(&mut unpinned_line),
+        )
+        .await??;
+        let unpinned: Value = serde_json::from_str(&unpinned_line)?;
+        assert_eq!(
+            unpinned.pointer("/error/data/rule_id"),
+            Some(&json!("tool_schema_pin"))
+        );
+        let stale_token = unpinned
+            .pointer("/error/data/_meta/deadbolt_session_token")
+            .cloned();
         writer.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":{}}}\n").await?;
         let mut pending_line = String::new();
         tokio::time::timeout(
@@ -352,6 +596,21 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
             pending_response.pointer("/error/data/rule_id"),
             Some(&json!("tool_schema_pin"))
         );
+        if with_lineage {
+            let handoff = json!({"jsonrpc":"2.0","id":13,"method":"initialize","params":{"_meta":{"deadbolt_session_token":stale_token}}});
+            writer.write_all(format!("{handoff}\n").as_bytes()).await?;
+            let mut handoff_line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                reader.read_line(&mut handoff_line),
+            )
+            .await??;
+            let handoff_response: Value = serde_json::from_str(&handoff_line)?;
+            assert_eq!(
+                handoff_response.pointer("/error/data/rule_id"),
+                Some(&json!("tool_schema_pin"))
+            );
+        }
         tokio::fs::write(&release, b"go").await?;
         for id in 1..=4 {
             let request = if id < 4 {
@@ -372,6 +631,30 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
             assert_eq!(response["id"], id);
             if id < 3 {
                 assert!(response.get("result").is_some());
+                if id == 1 && with_lineage {
+                    let expected = raw_hash(br#"{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"}"#);
+                    assert_eq!(
+                        response.pointer(
+                            "/result/_meta/deadbolt_session_token/pinned_tool_schemas/read_file"
+                        ),
+                        Some(&json!(expected))
+                    );
+                    let stale_request = json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"read_file","arguments":{},"_meta":{"deadbolt_session_token":stale_token}}});
+                    writer
+                        .write_all(format!("{stale_request}\n").as_bytes())
+                        .await?;
+                    let mut stale_line = String::new();
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(20),
+                        reader.read_line(&mut stale_line),
+                    )
+                    .await??;
+                    let stale_response: Value = serde_json::from_str(&stale_line)?;
+                    assert_eq!(
+                        stale_response.pointer("/error/data/rule_id"),
+                        Some(&json!("tool_schema_pin"))
+                    );
+                }
             } else {
                 assert_eq!(
                     response.pointer("/error/data/rule_id"),
@@ -391,6 +674,34 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
             assert_eq!(observations[1], ("read_file".to_owned(), expected));
             assert_ne!(observations[1].1, observations[2].1);
         }
+        {
+            let contexts = contexts.lock().map_err(|error| error.to_string())?;
+            assert_eq!(contexts.len(), 3);
+            assert_eq!(contexts[0].status, ToolSchemaPinStatus::New);
+            assert_eq!(contexts[1].status, ToolSchemaPinStatus::Matched);
+            assert_eq!(contexts[2].status, ToolSchemaPinStatus::Mismatch);
+            assert!(contexts[0].approved_sha256.is_none());
+            assert_eq!(
+                contexts[1].approved_sha256.as_ref(),
+                Some(&contexts[0].observed_sha256)
+            );
+            assert_eq!(
+                contexts[2].approved_sha256.as_ref(),
+                Some(&contexts[0].observed_sha256)
+            );
+            assert_ne!(contexts[2].observed_sha256, contexts[0].observed_sha256);
+            assert!(
+                contexts
+                    .iter()
+                    .all(|context| context.tool_name == "read_file"
+                        && context.session_id.is_some() == with_lineage)
+            );
+            assert!(
+                contexts
+                    .iter()
+                    .all(|context| context.session_id == contexts[0].session_id)
+            );
+        }
         let forwarded = tokio::fs::read_to_string(&child_log).await?;
         assert_eq!(forwarded.lines().count(), 3);
         assert!(!forwarded.contains("tools/call"));
@@ -403,13 +714,16 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
             .iter()
             .filter(|entry| entry["rule_id"] == "tool_schema_pin")
             .collect();
-        assert_eq!(denials.len(), 3);
+        assert_eq!(denials.len(), if with_lineage { 6 } else { 4 });
         assert!(
             denials.iter().all(|entry| entry["decision"] == "deny"
                 && entry["session_id"].is_string() == with_lineage)
         );
         assert_eq!(denials[0]["tool_name"], "read_file");
-        assert_eq!(denials[2]["tool_name"], "read_file");
+        assert_eq!(
+            denials.last().ok_or("missing denial")?["tool_name"],
+            "read_file"
+        );
         verify_audit_log(&audit_log).await?;
     }
     Ok(())
