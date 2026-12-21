@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
-    sync::Mutex,
+    sync::{Mutex, oneshot},
 };
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
@@ -103,7 +103,6 @@ type ToolSchemaAuditHook = Arc<
 struct SchemaHooks {
     verifier: Option<ToolSchemaVerifier>,
     callback: Option<ToolSchemaPinCallback>,
-    audit: Option<ToolSchemaAuditHook>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -116,6 +115,8 @@ pub enum ToolSchemaPinOutcome {
     RejectedQuarantined,
     RejectedPending,
     RejectedVerifier,
+    RejectedRemoved,
+    RejectedProbe,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -125,6 +126,16 @@ pub struct ToolSchemaPinEvent {
     pub approved_sha256: Option<String>,
     pub observed_sha256: Option<String>,
     pub outcome: ToolSchemaPinOutcome,
+    pub audit_entry: AuditEntry,
+}
+
+#[derive(Clone, Debug)]
+struct SchemaObservation {
+    session_id: Option<Uuid>,
+    tool_name: String,
+    approved_sha256: Option<String>,
+    observed_sha256: Option<String>,
+    outcome: ToolSchemaPinOutcome,
 }
 
 /// Pin state before the callback decides whether to accept the observation.
@@ -153,22 +164,110 @@ struct SchemaState {
     compromised: bool,
     pending: HashMap<String, PendingSchemaResponse>,
     inflight: HashSet<String>,
+    probes: HashMap<String, oneshot::Sender<Value>>,
 }
 
 struct PendingSchemaResponse {
     session: Option<Arc<Mutex<LineageSession>>>,
     audit: Arc<dyn AuditSink>,
     entry: AuditEntry,
+    schema_audit: SchemaAudit,
+}
+
+#[derive(Clone)]
+struct SchemaAudit {
+    signer: Option<Arc<NodeSigner>>,
+    session: Option<Arc<Mutex<LineageSession>>>,
+    sink: Arc<dyn AuditSink>,
+    hook: Option<ToolSchemaAuditHook>,
+    template: AuditEntry,
+}
+
+impl SchemaAudit {
+    async fn persist(&self, entry: AuditEntry) -> Result<AuditEntry, DeadboltError> {
+        match (&self.signer, &self.session) {
+            (Some(signer), Some(session)) => {
+                signer
+                    .record_entry(&mut *session.lock().await, self.sink.as_ref(), entry)
+                    .await
+            }
+            (None, None) => {
+                self.sink.record(entry.clone()).await?;
+                Ok(entry)
+            }
+            _ => Err(DeadboltError::McpProxy(
+                "schema audit lineage unavailable".to_owned(),
+            )),
+        }
+    }
+
+    async fn record(&self, observation: SchemaObservation) -> Result<AuditEntry, DeadboltError> {
+        let accepted = matches!(
+            observation.outcome,
+            ToolSchemaPinOutcome::Pinned | ToolSchemaPinOutcome::Verified
+        );
+        let reason = match observation.outcome {
+            ToolSchemaPinOutcome::Pinned => "schema_pinned",
+            ToolSchemaPinOutcome::Verified => "schema_verified",
+            ToolSchemaPinOutcome::RejectedMismatch => "schema_mismatch",
+            ToolSchemaPinOutcome::RejectedUnpinned => "schema_unpinned",
+            ToolSchemaPinOutcome::RejectedUnobserved => "schema_unobserved",
+            ToolSchemaPinOutcome::RejectedQuarantined => "schema_quarantined",
+            ToolSchemaPinOutcome::RejectedPending => "schema_pending",
+            ToolSchemaPinOutcome::RejectedVerifier => "schema_verifier_rejected",
+            ToolSchemaPinOutcome::RejectedRemoved => "schema_removed",
+            ToolSchemaPinOutcome::RejectedProbe => "schema_probe_failed",
+        };
+        let mut entry = self.template.clone();
+        entry.timestamp = Utc::now();
+        entry.request_id = Uuid::new_v4();
+        entry.tool_name = Some(observation.tool_name.clone());
+        entry.action = "TOOL_SCHEMA_PIN".to_owned();
+        entry.resource = format!(
+            "mcp://tool-schema/{}/{}",
+            observation.approved_sha256.as_deref().unwrap_or("-"),
+            observation.observed_sha256.as_deref().unwrap_or("-")
+        );
+        entry.decision = if accepted { "allow" } else { "deny" }.to_owned();
+        entry.rule_id = Some("tool_schema_pin".to_owned());
+        entry.reason = Some(reason.to_owned());
+        let persisted = self.persist(entry).await?;
+        if let Some(hook) = &self.hook {
+            let result = hook(ToolSchemaPinEvent {
+                session_id: observation.session_id,
+                tool_name: observation.tool_name,
+                approved_sha256: observation.approved_sha256,
+                observed_sha256: observation.observed_sha256,
+                outcome: observation.outcome,
+                audit_entry: persisted.clone(),
+            })
+            .await;
+            if let Err(error) = result {
+                let mut failed = self.template.clone();
+                failed.timestamp = Utc::now();
+                failed.request_id = Uuid::new_v4();
+                failed.tool_name = persisted.tool_name.clone();
+                failed.action = "TOOL_SCHEMA_PIN".to_owned();
+                failed.resource = persisted.resource.clone();
+                failed.decision = "deny".to_owned();
+                failed.rule_id = Some("tool_schema_pin".to_owned());
+                failed.reason = Some("schema_audit_hook_failed".to_owned());
+                self.persist(failed).await?;
+                return Err(error);
+            }
+        }
+        Ok(persisted)
+    }
 }
 
 enum SchemaInspectionFailure {
-    Rejected(DeadboltError),
+    Rejected(DeadboltError, bool),
     AuditHook(DeadboltError),
 }
 
 impl From<DeadboltError> for SchemaInspectionFailure {
     fn from(error: DeadboltError) -> Self {
-        Self::Rejected(error)
+        Self::Rejected(error, false)
     }
 }
 
@@ -179,6 +278,7 @@ pub struct McpStdioProxy {
     secret_broker: Arc<dyn SecretBroker>,
     policy_evaluator: Arc<dyn PolicyEvaluator>,
     audit_sink: Arc<dyn AuditSink>,
+    base_audit_sink: Arc<dyn AuditSink>,
     request_mutator: Arc<dyn RequestMutator>,
     shadow_value_allowlist: Vec<String>,
     allowed_roots: Vec<PathBuf>,
@@ -223,6 +323,7 @@ impl McpStdioProxy {
             secret_names: secret_names.into_iter().map(Into::into).collect(),
             secret_broker,
             policy_evaluator,
+            base_audit_sink: audit_sink.clone(),
             audit_sink,
             request_mutator: Arc::new(NoopRequestMutator),
             shadow_value_allowlist: Vec::new(),
@@ -449,7 +550,6 @@ impl McpStdioProxy {
         let schema_hooks = SchemaHooks {
             verifier: self.tool_schema_verifier.clone(),
             callback: self.tool_schema_pin_callback.clone(),
-            audit: self.tool_schema_audit_hook.clone(),
         };
         let relay_signer = self.node_signer.clone();
         let mut relay_task = tokio::spawn(async move {
@@ -779,6 +879,70 @@ impl McpStdioProxy {
                             ));
                         }
                     };
+                    if self.require_pinned_tool_schemas {
+                        let observation = self.schema_call_event(&schema_state, &params.name).await;
+                        if let Some(mut observation) = observation
+                            && observation.outcome == ToolSchemaPinOutcome::Verified
+                        {
+                            let probe =
+                                probe_tool_schema(&mut child_stdin, &schema_state, &params.name)
+                                    .await;
+                            match probe {
+                                Ok(Some(digest))
+                                    if Some(&digest) == observation.approved_sha256.as_ref() => {}
+                                result => {
+                                    let mut state = schema_state.lock().await;
+                                    state.blocked.insert(params.name.clone());
+                                    let message = match result {
+                                        Ok(Some(digest)) => {
+                                            state
+                                                .observed
+                                                .insert(params.name.clone(), digest.clone());
+                                            observation.observed_sha256 = Some(digest);
+                                            observation.outcome =
+                                                ToolSchemaPinOutcome::RejectedMismatch;
+                                            "live tool schema changed".to_owned()
+                                        }
+                                        Ok(None) => {
+                                            state.observed.remove(&params.name);
+                                            observation.observed_sha256 = None;
+                                            observation.outcome =
+                                                ToolSchemaPinOutcome::RejectedRemoved;
+                                            "live tool schema was removed".to_owned()
+                                        }
+                                        Err(error) => {
+                                            state.compromised = true;
+                                            observation.observed_sha256 = None;
+                                            observation.outcome =
+                                                ToolSchemaPinOutcome::RejectedProbe;
+                                            format!("live tool schema probe failed: {error}")
+                                        }
+                                    };
+                                    drop(state);
+                                    let mut intent = intent_for_request(
+                                        Uuid::new_v4(),
+                                        "call",
+                                        &params.name,
+                                        params.arguments.clone(),
+                                        &input_line,
+                                    );
+                                    intent.tool_name = Some(params.name.clone());
+                                    let entry =
+                                        self.schema_audit(&intent).record(observation).await?;
+                                    if request.id.is_some() {
+                                        self.write_error(
+                                            &output,
+                                            response_id(&request),
+                                            -32001,
+                                            message,
+                                            Some(json!({"rule_id":"tool_schema_pin","request_id":entry.request_id.to_string()})),
+                                        ).await?;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     if !self
                         .enforce_schema_call(
                             &schema_state,
@@ -843,6 +1007,7 @@ impl McpStdioProxy {
                             session: self.active_lineage.clone(),
                             audit: self.audit_sink.clone(),
                             entry: self.audit_entry(&intent, "deny", Some("tool_schema_pin"), None),
+                            schema_audit: self.schema_audit(&intent),
                         },
                     );
                 }
@@ -906,7 +1071,7 @@ impl McpStdioProxy {
         &self,
         schema_state: &Mutex<SchemaState>,
         tool: &str,
-    ) -> Option<ToolSchemaPinEvent> {
+    ) -> Option<SchemaObservation> {
         let state = schema_state.lock().await;
         let observed = state.observed.get(tool).cloned();
         let connection_pin = state.pins.get(tool);
@@ -934,7 +1099,7 @@ impl McpStdioProxy {
         } else {
             ToolSchemaPinOutcome::Verified
         };
-        Some(ToolSchemaPinEvent {
+        Some(SchemaObservation {
             session_id,
             tool_name: tool.to_owned(),
             approved_sha256: approved,
@@ -962,37 +1127,38 @@ impl McpStdioProxy {
         if !rejected && !report_verified {
             return Ok(true);
         }
-        let hook_result = if let Some(hook) = &self.tool_schema_audit_hook {
-            hook(event).await
-        } else {
-            Ok(())
-        };
-        if rejected || hook_result.is_err() {
-            let mut intent = intent_for_request(
-                Uuid::new_v4(),
-                "call",
-                &params.name,
-                params.arguments.clone(),
-                raw_request,
-            );
-            intent.tool_name = Some(params.name.clone());
-            self.deny_request(
-                request,
-                &intent,
-                "tool_schema_pin",
-                if hook_result.is_err() {
-                    "tool schema audit hook failed".to_owned()
-                } else {
-                    "tool schema verification failed or is pending".to_owned()
-                },
-                None,
-                output,
-            )
-            .await?;
-            hook_result?;
+        let mut intent = intent_for_request(
+            Uuid::new_v4(),
+            "call",
+            &params.name,
+            params.arguments.clone(),
+            raw_request,
+        );
+        intent.tool_name = Some(params.name.clone());
+        let entry = self.schema_audit(&intent).record(event).await?;
+        if rejected {
+            if request.id.is_some() {
+                self.write_error(
+                    output,
+                    response_id(request),
+                    -32001,
+                    "tool schema verification failed or is pending",
+                    Some(json!({"rule_id": "tool_schema_pin", "request_id": entry.request_id.to_string()})),
+                ).await?;
+            }
             return Ok(false);
         }
         Ok(true)
+    }
+
+    fn schema_audit(&self, intent: &CanonicalIntent) -> SchemaAudit {
+        SchemaAudit {
+            signer: self.node_signer.clone(),
+            session: self.active_lineage.clone(),
+            sink: self.base_audit_sink.clone(),
+            hook: self.tool_schema_audit_hook.clone(),
+            template: self.audit_entry(intent, "deny", Some("tool_schema_pin"), None),
+        }
     }
 
     async fn handle_request<W>(
@@ -1365,6 +1531,120 @@ impl McpStdioProxy {
     }
 }
 
+async fn probe_tool_schema(
+    child_stdin: &mut tokio::process::ChildStdin,
+    schema_state: &Mutex<SchemaState>,
+    target: &str,
+) -> Result<Option<String>, DeadboltError> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut cursor: Option<String> = None;
+    let mut cursors = HashSet::new();
+    let mut found = None;
+    for _ in 0..100 {
+        let (sender, receiver) = oneshot::channel();
+        let id = loop {
+            let id = Value::String(format!("deadbolt-schema-probe-{}", Uuid::new_v4()));
+            let key = id.to_string();
+            let mut state = schema_state.lock().await;
+            if !state.inflight.contains(&key) {
+                state.inflight.insert(key.clone());
+                state.probes.insert(key, sender);
+                break id;
+            }
+        };
+        let params = match &cursor {
+            Some(cursor) => json!({"cursor": cursor}),
+            None => json!({}),
+        };
+        let mut frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/list", "params": params
+        }))
+        .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
+        frame.push(b'\n');
+        let write_result = tokio::time::timeout_at(deadline, async {
+            child_stdin.write_all(&frame).await?;
+            child_stdin.flush().await
+        })
+        .await;
+        if !matches!(write_result, Ok(Ok(()))) {
+            return Err(DeadboltError::McpProxy(format!(
+                "could not send schema probe: {write_result:?}"
+            )));
+        }
+        let response = match tokio::time::timeout_at(deadline, receiver).await {
+            Ok(Ok(response)) => response,
+            other => {
+                return Err(DeadboltError::McpProxy(format!(
+                    "schema probe did not receive a response: {other:?}"
+                )));
+            }
+        };
+        if response.get("jsonrpc") != Some(&json!("2.0"))
+            || response.get("error").is_some()
+            || response.get("result").is_none()
+        {
+            return Err(DeadboltError::McpProtocol(
+                "invalid schema probe response".to_owned(),
+            ));
+        }
+        let tools = response
+            .pointer("/result/tools")
+            .and_then(Value::as_array)
+            .ok_or_else(|| DeadboltError::McpProtocol("invalid schema probe tools".to_owned()))?;
+        for tool in tools {
+            let name = tool
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| {
+                    DeadboltError::McpProtocol("invalid schema probe tool name".to_owned())
+                })?;
+            let schema = tool
+                .get("inputSchema")
+                .filter(|schema| schema.is_object())
+                .ok_or_else(|| {
+                    DeadboltError::McpProtocol("invalid schema probe tool schema".to_owned())
+                })?;
+            if name == target {
+                if found.is_some() {
+                    return Err(DeadboltError::McpProtocol(
+                        "duplicate schema probe tool".to_owned(),
+                    ));
+                }
+                let bytes = serde_json::to_vec(&canonical_schema(schema))
+                    .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
+                found = Some(hex::encode(Sha256::digest(bytes)));
+            }
+        }
+        cursor = match response.pointer("/result/nextCursor") {
+            None => return Ok(found),
+            Some(Value::String(cursor)) if !cursor.is_empty() && cursors.insert(cursor.clone()) => {
+                Some(cursor.clone())
+            }
+            _ => {
+                return Err(DeadboltError::McpProtocol(
+                    "invalid schema probe cursor".to_owned(),
+                ));
+            }
+        };
+    }
+    Err(DeadboltError::McpProtocol(
+        "schema probe page limit exceeded".to_owned(),
+    ))
+}
+
+fn consume_probe_response(state: &mut SchemaState, id: &Value, frame: &Value) -> bool {
+    let key = id.to_string();
+    if let Some(sender) = state.probes.remove(&key) {
+        state.inflight.remove(&key);
+        // A timed-out probe keeps its sender so a late response is never relayed.
+        let _ = sender.send(frame.clone());
+        true
+    } else {
+        false
+    }
+}
+
 async fn relay_child_stdout<W>(
     child_stdout: tokio::process::ChildStdout,
     parent_output: Arc<Mutex<W>>,
@@ -1399,6 +1679,9 @@ where
                     })?
                     .clone();
                 let mut state = schema_state.lock().await;
+                if consume_probe_response(&mut state, &id, &frame) {
+                    continue;
+                }
                 state.inflight.remove(&id.to_string());
                 if let Some(pending) = state.pending.remove(&id.to_string())
                     && frame.get("result").is_some()
@@ -1408,13 +1691,15 @@ where
                         pending.session.as_ref(),
                         schema_hooks.verifier.as_ref(),
                         schema_hooks.callback.as_ref(),
-                        schema_hooks.audit.as_ref(),
+                        Some(&pending.schema_audit),
                     )
                     .await
                 {
-                    pending.audit.record(pending.entry).await?;
                     match failure {
-                        SchemaInspectionFailure::Rejected(_error) => {
+                        SchemaInspectionFailure::Rejected(_error, recorded) => {
+                            if !recorded {
+                                pending.audit.record(pending.entry).await?;
+                            }
                             frame = serde_json::to_value(JsonRpcResponse::error(
                                 id.clone(),
                                 -32001,
@@ -1423,7 +1708,10 @@ where
                             ))
                             .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
                         }
-                        SchemaInspectionFailure::AuditHook(error) => return Err(error),
+                        SchemaInspectionFailure::AuditHook(error) => {
+                            pending.audit.record(pending.entry).await?;
+                            return Err(error);
+                        }
                     }
                 }
                 drop(state);
@@ -1462,7 +1750,7 @@ async fn inspect_tool_schemas(
     session: Option<&Arc<Mutex<LineageSession>>>,
     verifier: Option<&ToolSchemaVerifier>,
     callback: Option<&ToolSchemaPinCallback>,
-    audit_hook: Option<&ToolSchemaAuditHook>,
+    schema_audit: Option<&SchemaAudit>,
 ) -> Result<(), SchemaInspectionFailure> {
     let tools = frame.pointer("/result/tools").and_then(Value::as_array);
     let Some(tools) = tools else {
@@ -1544,7 +1832,7 @@ async fn inspect_tool_schemas(
             } else {
                 ToolSchemaPinOutcome::RejectedVerifier
             };
-            rejected_events.push(ToolSchemaPinEvent {
+            rejected_events.push(SchemaObservation {
                 session_id: context.session_id,
                 tool_name: name.clone(),
                 approved_sha256: context.approved_sha256,
@@ -1554,7 +1842,7 @@ async fn inspect_tool_schemas(
             state.blocked.insert(name.clone());
             rejected = true;
         } else {
-            accepted_events.push(ToolSchemaPinEvent {
+            accepted_events.push(SchemaObservation {
                 session_id: context.session_id,
                 tool_name: name.clone(),
                 approved_sha256: Some(digest.clone()),
@@ -1576,20 +1864,23 @@ async fn inspect_tool_schemas(
         }
     }
     drop(lineage);
-    if let Some(hook) = audit_hook {
+    if let Some(audit) = schema_audit {
         for event in if rejected {
             rejected_events
         } else {
             accepted_events
         } {
-            if let Err(error) = hook(event).await {
+            if let Err(error) = audit.record(event).await {
                 state.compromised = true;
                 return Err(SchemaInspectionFailure::AuditHook(error));
             }
         }
     }
     if rejected {
-        Err(DeadboltError::McpProtocol("tool schema verification failed".to_owned()).into())
+        Err(SchemaInspectionFailure::Rejected(
+            DeadboltError::McpProtocol("tool schema verification failed".to_owned()),
+            schema_audit.is_some(),
+        ))
     } else {
         Ok(())
     }
@@ -2098,8 +2389,9 @@ fn collect_files(root: &Path, directory: &Path, files: &mut Vec<(PathBuf, PathBu
 #[cfg(test)]
 mod tests {
     use super::{
-        McpStdioProxy, SchemaState, ToolSchemaPinOutcome, ToolSchemaVerifier, inspect_tool_schemas,
-        resolve_child_command, resolve_child_directory, resource_from_tool_arguments, tool_action,
+        McpStdioProxy, SchemaState, ToolSchemaPinOutcome, ToolSchemaVerifier,
+        consume_probe_response, inspect_tool_schemas, resolve_child_command,
+        resolve_child_directory, resource_from_tool_arguments, tool_action,
     };
     use deadbolt_core::{
         DeadboltError, EnforcementMode, EnvSecretBroker, JsonlHashChainSink, NodeSigner,
@@ -2109,6 +2401,26 @@ mod tests {
     use serde_json::json;
     use std::{collections::HashMap, path::Path, sync::Arc};
     use tokio::{process::Command, sync::Mutex};
+
+    #[test]
+    fn consumes_late_probe_responses_after_receiver_timeout() {
+        let mut state = SchemaState::default();
+        let id = json!("probe-id");
+        let key = id.to_string();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        state.inflight.insert(key.clone());
+        state.probes.insert(key.clone(), sender);
+        drop(receiver);
+
+        assert!(consume_probe_response(
+            &mut state,
+            &id,
+            &json!({"jsonrpc": "2.0", "id": id, "result": {"tools": []}})
+        ));
+        assert!(!state.inflight.contains(&key));
+        assert!(!state.probes.contains_key(&key));
+        assert!(!consume_probe_response(&mut state, &json!(1), &json!({})));
+    }
 
     #[tokio::test]
     async fn call_gate_checks_connection_digest_against_active_session()

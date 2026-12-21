@@ -415,9 +415,22 @@ tokens are issued after response inspection. A token that would discard pins
 already known to the current live session is rejected. Empty pin maps are
 omitted from signed claims for compatibility with earlier tokens.
 
+With required pins enabled, each authorized `tools/call` also triggers an
+internal `tools/list` probe after mutation and before forwarding. Synthetic
+request IDs are correlated locally and their responses are not relayed. The
+proxy follows pagination (up to 100 pages within a 10-second deadline), rejects
+missing, changed or unpinned tools, and fails closed on malformed responses,
+cursor loops, errors or timeouts. Probe failure quarantines the connection;
+schema mismatch or removal quarantines the tool.
+
 The optional `with_tool_schema_audit_hook` asynchronously receives
 `ToolSchemaPinEvent` with session ID, tool name, optional approved and observed
-digests, and an outcome for pinning, verification or rejection. Events for
+digests, an outcome, and the persisted `AuditEntry` for pinning, verification
+or rejection. Each such event is written first through the active session
+lineage and audit sink when lineage is enabled, with fixed reason and rule
+categories; its resource contains the approved and observed hashes (or `-`
+when absent). A lineage audit sink must support returning its persisted entry.
+Without lineage the event is written through the configured audit sink. Events for
 successful lists are emitted after the entire list is accepted; failed lists
 emit events only for rejected tools. A verified call emits one event immediately
 before forwarding, after mutation checks. The hook is awaited and a failure is
@@ -426,8 +439,9 @@ The hook is responsible for persisting or signing its own checkpoints.
 List-event hooks run while schema processing is serialized; they must not wait
 for another request on the same proxy connection.
 
-Only advertised input schemas are covered, not descriptions, output schemas, or
-unannounced server-side changes. Quarantine is connection-local and is not
+Only advertised input schemas are covered, not descriptions or output schemas.
+The probe cannot prevent a child from changing behavior or its schema between
+the probe and the call. Quarantine is connection-local and is not
 carried by handoff tokens. Tokens are snapshots: independent connections can
 still resume an older, unconsumed token until it expires. Cross-node rollback
 prevention requires external coordination. Revalidation checks advertised

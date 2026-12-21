@@ -333,6 +333,8 @@ async fn pinned_tool_call_survives_mcp_handoff() -> Result<(), Box<dyn std::erro
 param($log)
 $responses = @(
  '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object"}}]}}',
+ '{"jsonrpc":"2.0","id":"PROBEID","result":{"tools":[{"name":"other","inputSchema":{"type":"object"}}],"nextCursor":"next"}}',
+ '{"jsonrpc":"2.0","id":"PROBEID","result":{"tools":[{"name":"read_file","inputSchema":{"type":"object"}}]}}',
  '{"jsonrpc":"2.0","id":3,"result":{}}',
  '{"jsonrpc":"2.0","id":4,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"string"}}]}}'
 )
@@ -340,6 +342,10 @@ foreach ($response in $responses) {
     $line = [Console]::In.ReadLine()
     if ($null -eq $line) { exit 1 }
     [IO.File]::AppendAllText($log, $line + "`n")
+    if ($response.Contains("PROBEID")) {
+        $probe = $line | ConvertFrom-Json
+        $response = $response.Replace("PROBEID", $probe.id)
+    }
     [Console]::Out.WriteLine($response)
 }
 while ($null -ne ($line = [Console]::In.ReadLine())) { [IO.File]::AppendAllText($log, $line + "`n") }
@@ -361,10 +367,11 @@ while ($null -ne ($line = [Console]::In.ReadLine())) { [IO.File]::AppendAllText(
     let child_b = {
         let mut command = Command::new("sh");
         command.args(["-c", r#"
-for response in '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object"}}]}}' '{"jsonrpc":"2.0","id":3,"result":{}}' '{"jsonrpc":"2.0","id":4,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"string"}}]}}'
+for response in '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object"}}]}}' '{"jsonrpc":"2.0","id":"PROBEID","result":{"tools":[{"name":"other","inputSchema":{"type":"object"}}],"nextCursor":"next"}}' '{"jsonrpc":"2.0","id":"PROBEID","result":{"tools":[{"name":"read_file","inputSchema":{"type":"object"}}]}}' '{"jsonrpc":"2.0","id":3,"result":{}}' '{"jsonrpc":"2.0","id":4,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"string"}}]}}'
 do
   IFS= read -r line || exit 1
   printf '%s\n' "$line" >> "$1"
+  case "$response" in *PROBEID*) id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'); response=$(printf '%s' "$response" | sed "s/PROBEID/$id/");; esac
   printf '%s\n' "$response"
 done
 while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
@@ -471,7 +478,8 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
     drop(writer);
     task.await??;
     let forwarded = tokio::fs::read_to_string(&child_log).await?;
-    assert_eq!(forwarded.lines().count(), 3);
+    assert_eq!(forwarded.lines().count(), 5);
+    assert!(forwarded.contains("\"cursor\":\"next\""));
     assert!(forwarded.contains("tools/call"));
     {
         let contexts = contexts.lock().map_err(|error| error.to_string())?;
@@ -550,6 +558,228 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
 }
 
 #[tokio::test]
+async fn live_probe_rejects_silent_schema_mutation_and_audits_lineage()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (mode, reason, outcome) in [
+        (
+            "mutated",
+            "schema_mismatch",
+            ToolSchemaPinOutcome::RejectedMismatch,
+        ),
+        (
+            "removed",
+            "schema_removed",
+            ToolSchemaPinOutcome::RejectedRemoved,
+        ),
+        (
+            "error",
+            "schema_probe_failed",
+            ToolSchemaPinOutcome::RejectedProbe,
+        ),
+    ] {
+        let directory = tempfile::tempdir()?;
+        let quota = QuotaManager::open(directory.path().join("usage"), QuotaMode::Community)?;
+        let signer = Arc::new(NodeSigner::new(
+            "probe-node".to_owned(),
+            SigningKey::from_bytes(&[42; 32]),
+            HashMap::new(),
+            quota.state_path(),
+            directory.path().join("nonces"),
+        )?);
+        let child_log = directory.path().join("child.log");
+        let audit_log = directory.path().join("audit.jsonl");
+        #[cfg(windows)]
+        let command = {
+            let system_root = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
+            let script = directory.path().join("silent-mutation.ps1");
+            tokio::fs::write(&script, r#"
+param($log, $mode)
+$line = [Console]::In.ReadLine()
+if ($null -eq $line) { exit 1 }
+[IO.File]::AppendAllText($log, $line + "`n")
+[Console]::Out.WriteLine('{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object"}}]}}')
+$line = [Console]::In.ReadLine()
+if ($null -eq $line) { exit 1 }
+[IO.File]::AppendAllText($log, $line + "`n")
+$probe = $line | ConvertFrom-Json
+$response = switch ($mode) {
+    "mutated" { '{"jsonrpc":"2.0","id":"PROBEID","result":{"tools":[{"name":"read_file","inputSchema":{"type":"string"}}]}}' }
+    "removed" { '{"jsonrpc":"2.0","id":"PROBEID","result":{"tools":[]}}' }
+    "error" { '{"jsonrpc":"2.0","id":"PROBEID","error":{"code":-32603,"message":"failure"}}' }
+}
+$response = $response.Replace("PROBEID", $probe.id)
+[Console]::Out.WriteLine($response)
+while ($null -ne ($line = [Console]::In.ReadLine())) { [IO.File]::AppendAllText($log, $line + "`n") }
+"#).await?;
+            let mut command = Command::new(
+                Path::new(&system_root)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe"),
+            );
+            command
+                .args(["-NoProfile", "-File"])
+                .arg(script)
+                .arg(&child_log)
+                .arg(mode);
+            command
+        };
+        #[cfg(unix)]
+        let command = {
+            let mut command = Command::new("sh");
+            command.args(["-c", r#"
+IFS= read -r line || exit 1
+printf '%s\n' "$line" >> "$1"
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object"}}]}}'
+IFS= read -r line || exit 1
+printf '%s\n' "$line" >> "$1"
+id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+case "$2" in
+  mutated) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":{\"tools\":[{\"name\":\"read_file\",\"inputSchema\":{\"type\":\"string\"}}]}}" ;;
+  removed) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"result\":{\"tools\":[]}}" ;;
+  error) printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":\"$id\",\"error\":{\"code\":-32603,\"message\":\"failure\"}}" ;;
+esac
+while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
+"#, "child"]).arg(&child_log).arg(mode);
+            command
+        };
+        let events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let observed = events.clone();
+        let proxy = deadbolt_mcp::McpStdioProxy::new(
+            command,
+            std::iter::empty::<String>(),
+            Arc::new(TestSecretBroker),
+            Arc::new(RegoEvaluator::new(
+                include_str!("../../../policies/default.rego"),
+                EnforcementMode::Enforce,
+            )),
+            Arc::new(JsonlHashChainSink::open(&audit_log).await?),
+        )
+        .with_node_signer(signer)
+        .with_required_tool_schema_pins(true)
+        .with_tool_schema_audit_hook(move |event| {
+            let observed = observed.clone();
+            async move {
+                observed.lock().await.push(event);
+                Ok(())
+            }
+        });
+        #[cfg(windows)]
+        let proxy = proxy.with_extra_child_env(HashMap::from([(
+            "SystemRoot".to_owned(),
+            std::env::var("SystemRoot")?,
+        )]));
+        let (proxy_input, mut writer) = tokio::io::duplex(8192);
+        let (reader, proxy_output) = tokio::io::duplex(8192);
+        let task = tokio::spawn(proxy.run_with_io(proxy_input, proxy_output));
+        let mut reader = BufReader::new(reader);
+        writer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n")
+            .await?;
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            reader.read_line(&mut line),
+        )
+        .await??;
+        let list: Value = serde_json::from_str(&line)?;
+        assert_eq!(list["id"], 1);
+        writer.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":{\"path\":\"data/safe\"}}}\n").await?;
+        line.clear();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            reader.read_line(&mut line),
+        )
+        .await??;
+        let denied: Value = serde_json::from_str(&line)?;
+        assert_eq!(denied["id"], 2);
+        assert_eq!(
+            denied.pointer("/error/data/rule_id"),
+            Some(&json!("tool_schema_pin"))
+        );
+        assert!(!line.contains("deadbolt-schema-probe-"));
+        drop(writer);
+        task.await??;
+        let forwarded = tokio::fs::read_to_string(&child_log).await?;
+        assert_eq!(forwarded.lines().count(), 2);
+        assert!(!forwarded.contains("tools/call"));
+        assert!(forwarded.contains("deadbolt-schema-probe-"));
+        let entries: Vec<Value> = tokio::fs::read_to_string(&audit_log)
+            .await?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let mismatch = entries
+            .iter()
+            .find(|entry| entry["reason"] == reason)
+            .ok_or("missing mismatch audit")?;
+        assert_eq!(mismatch["decision"], "deny");
+        assert_eq!(mismatch["rule_id"], "tool_schema_pin");
+        assert_eq!(mismatch["tool_name"], "read_file");
+        assert_eq!(mismatch["node_id"], "probe-node");
+        assert!(mismatch["session_id"].is_string());
+        assert!(mismatch["session_seq"].is_u64());
+        assert!(mismatch["prev_session_hash"].is_string());
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["reason"] == "schema_pinned")
+        );
+        {
+            let events = events.lock().await;
+            let event = events
+                .iter()
+                .find(|event| event.outcome == outcome)
+                .ok_or("missing mismatch callback")?;
+            assert_eq!(
+                event.approved_sha256.as_deref(),
+                Some(raw_hash(br#"{"type":"object"}"#).as_str())
+            );
+            if mode == "mutated" {
+                assert_eq!(
+                    event.observed_sha256.as_deref(),
+                    Some(raw_hash(br#"{"type":"string"}"#).as_str())
+                );
+            } else {
+                assert!(event.observed_sha256.is_none());
+            }
+            let recorded = serde_json::to_value(&event.audit_entry)?;
+            assert!(
+                event
+                    .audit_entry
+                    .resource
+                    .contains(&raw_hash(br#"{"type":"object"}"#))
+            );
+            if mode == "mutated" {
+                assert!(
+                    event
+                        .audit_entry
+                        .resource
+                        .contains(&raw_hash(br#"{"type":"string"}"#))
+                );
+            }
+            for field in [
+                "request_id",
+                "session_id",
+                "session_seq",
+                "prev_session_hash",
+                "node_id",
+                "node_seq_num",
+                "node_prev_hash",
+                "rule_id",
+                "reason",
+                "resource",
+            ] {
+                assert_eq!(recorded[field], mismatch[field], "{field}");
+            }
+        }
+        verify_audit_log(&audit_log).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn failing_schema_audit_hook_blocks_calls_and_list_responses()
 -> Result<(), Box<dyn std::error::Error>> {
     for on_list in [false, true] {
@@ -615,13 +845,7 @@ async fn failing_schema_audit_hook_blocks_calls_and_list_responses()
         assert!(error.to_string().contains("checkpoint unavailable"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(!output.contains("\"result\""));
-        if !on_list {
-            let response: Value = serde_json::from_str(&output)?;
-            assert_eq!(
-                response.pointer("/error/data/rule_id"),
-                Some(&json!("tool_schema_pin"))
-            );
-        }
+        assert!(output.is_empty());
         let entries = tokio::fs::read_to_string(&audit_log).await?;
         assert!(
             entries
@@ -926,7 +1150,7 @@ while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
             .collect::<Result<_, _>>()?;
         let denials: Vec<_> = entries
             .iter()
-            .filter(|entry| entry["rule_id"] == "tool_schema_pin")
+            .filter(|entry| entry["rule_id"] == "tool_schema_pin" && entry["decision"] == "deny")
             .collect();
         assert_eq!(denials.len(), if with_lineage { 6 } else { 4 });
         assert!(

@@ -175,8 +175,34 @@ impl NodeSigner {
         &self,
         session: &mut LineageSession,
         audit: &dyn AuditSink,
-        mut entry: AuditEntry,
+        entry: AuditEntry,
     ) -> Result<(), DeadboltError> {
+        let (sequence, entry) = self.prepare_entry(session, entry)?;
+        let hash = audit.record_lineage(entry).await?;
+        session.sequence = sequence;
+        session.hash = hash;
+        Ok(())
+    }
+
+    /// Record an event and return the persisted lineage-enriched audit entry.
+    pub async fn record_entry(
+        &self,
+        session: &mut LineageSession,
+        audit: &dyn AuditSink,
+        entry: AuditEntry,
+    ) -> Result<AuditEntry, DeadboltError> {
+        let (sequence, entry) = self.prepare_entry(session, entry)?;
+        let (hash, entry) = audit.record_lineage_entry(entry).await?;
+        session.sequence = sequence;
+        session.hash = hash;
+        Ok(entry)
+    }
+
+    fn prepare_entry(
+        &self,
+        session: &LineageSession,
+        mut entry: AuditEntry,
+    ) -> Result<(u64, AuditEntry), DeadboltError> {
         let sequence = session
             .sequence
             .checked_add(1)
@@ -187,10 +213,7 @@ impl NodeSigner {
         entry.session_seq = Some(sequence);
         entry.prev_session_hash = Some(session.hash.clone());
         entry.pid = Some(std::process::id());
-        let hash = audit.record_lineage(entry).await?;
-        session.sequence = sequence;
-        session.hash = hash;
-        Ok(())
+        Ok((sequence, entry))
     }
 
     pub fn issue(&self, session: &LineageSession) -> Result<SessionHandoffToken, DeadboltError> {

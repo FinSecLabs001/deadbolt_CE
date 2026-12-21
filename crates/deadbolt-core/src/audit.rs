@@ -98,6 +98,15 @@ pub trait AuditSink: Send + Sync {
             "audit sink does not support session lineage".to_owned(),
         ))
     }
+
+    async fn record_lineage_entry(
+        &self,
+        _entry: AuditEntry,
+    ) -> Result<(String, AuditEntry), DeadboltError> {
+        Err(DeadboltError::AuditChainIntegrity(
+            "audit sink cannot return persisted lineage entries".to_owned(),
+        ))
+    }
 }
 
 pub struct JsonlHashChainSink {
@@ -321,7 +330,7 @@ impl JsonlHashChainSink {
     }
 
     pub async fn record_hashed(&self, entry: AuditEntry) -> Result<String, DeadboltError> {
-        self.append(entry, false).await
+        self.append(entry, false).await.map(|(hash, _)| hash)
     }
 }
 
@@ -332,6 +341,13 @@ impl AuditSink for JsonlHashChainSink {
     }
 
     async fn record_lineage(&self, entry: AuditEntry) -> Result<String, DeadboltError> {
+        self.append(entry, true).await.map(|(hash, _)| hash)
+    }
+
+    async fn record_lineage_entry(
+        &self,
+        entry: AuditEntry,
+    ) -> Result<(String, AuditEntry), DeadboltError> {
         self.append(entry, true).await
     }
 }
@@ -341,7 +357,7 @@ impl JsonlHashChainSink {
         &self,
         mut entry: AuditEntry,
         enforce_lineage: bool,
-    ) -> Result<String, DeadboltError> {
+    ) -> Result<(String, AuditEntry), DeadboltError> {
         let mut state = self.state.lock().await;
         if let Some(reason) = state.failed.as_ref() {
             return Err(DeadboltError::AuditChainIntegrity(format!(
@@ -414,6 +430,7 @@ impl JsonlHashChainSink {
             entry.node_prev_hash = Some(state.previous_hash.clone());
         }
 
+        let persisted_entry = entry.clone();
         let mut line = AuditLogLine {
             sequence: state.next_sequence,
             timestamp: entry.timestamp,
@@ -491,7 +508,7 @@ impl JsonlHashChainSink {
         if let Some(node) = line.node_id {
             state.node_id = Some(node);
         }
-        Ok(line.entry_hash)
+        Ok((line.entry_hash, persisted_entry))
     }
 }
 
