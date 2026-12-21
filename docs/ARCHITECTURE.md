@@ -351,8 +351,9 @@ flowchart TD
     E --> L
     B -->|invalid token / parse error| L
     M -->|mutation or path error| L
-    O["MCP child stdout"] --> P["Relay response / attach session metadata"]
-    P --> Q["stdout JSONL"]
+    O["MCP child stdout"] --> P["Correlate tools/list; pin and verify input schemas"]
+    P --> R["Attach session metadata / relay or deny and audit"]
+    R --> Q["stdout JSONL"]
 ```
 
 ```mermaid
@@ -388,6 +389,20 @@ Allow and shadow-deny records also include their rule IDs before
 mutation/forwarding (`:726-736`). The MCP-specific request guard is
 filesystem-path validation; the inspected MCP flow does not run the HTTP
 proxy's DNS/IP SSRF checks.
+
+For each successful `tools/list` response, the stdio proxy hashes each tool's
+`inputSchema` as compact JSON with object keys sorted recursively and arrays
+kept in order (this is not RFC 8785 canonicalization). It pins the lowercase
+SHA-256 digest by tool name for the live connection, and also in the active
+`LineageSession` when lineage is enabled. `with_tool_schema_verifier` exposes
+each name and digest to downstream editions; a callback error rejects the
+response. A changed or rejected schema quarantines that tool for the remaining
+connection, and a malformed list quarantines all tools. Rejections are audited,
+including subsequent denied calls; calls are denied while any list response is
+outstanding. Calls before discovery remain allowed for compatibility. Only
+advertised input schemas are covered, not descriptions, output schemas, or
+unannounced server-side changes. Pins and quarantines are in memory and are not
+carried in session handoff tokens or across connections.
 
 ### C. HTTP request, SSRF/policy checks, upstream, and audit
 

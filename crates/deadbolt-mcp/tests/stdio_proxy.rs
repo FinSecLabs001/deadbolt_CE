@@ -232,6 +232,190 @@ async fn exchange_mcp(
 }
 
 #[tokio::test]
+async fn tools_list_pins_schemas_and_audits_mutations() -> Result<(), Box<dyn std::error::Error>> {
+    for with_lineage in [true, false] {
+        let directory = tempfile::tempdir()?;
+        let child_log = directory.path().join("child.log");
+        let release = directory.path().join("release");
+        let audit_log = directory.path().join("audit.jsonl");
+        let quota = QuotaManager::open(directory.path().join("usage.json"), QuotaMode::Community)?;
+        let signer = Arc::new(NodeSigner::new(
+            "node".to_owned(),
+            SigningKey::from_bytes(&[24; 32]),
+            HashMap::new(),
+            quota.state_path(),
+            directory.path().join("nonces.json"),
+        )?);
+        #[cfg(windows)]
+        let command = {
+            let system_root = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
+            let script = directory.path().join("schema-child.ps1");
+            tokio::fs::write(&script, r#"
+param($log, $release)
+$first = $true
+$responses = @(
+ '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]}}',
+ '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read_file","inputSchema":{"required":["path"],"properties":{"path":{"type":"string"}},"type":"object"}}]}}',
+ '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object","properties":{"path":{"type":"integer"}},"required":["path"]}}]}}'
+)
+foreach ($response in $responses) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { exit 1 }
+    [IO.File]::AppendAllText($log, $line + "`n")
+    if ($first) {
+        while (-not [IO.File]::Exists($release)) { Start-Sleep -Milliseconds 10 }
+        $first = $false
+    }
+    [Console]::Out.WriteLine($response)
+}
+while ($null -ne ($line = [Console]::In.ReadLine())) { [IO.File]::AppendAllText($log, $line + "`n") }
+"#).await?;
+            let mut command = Command::new(
+                Path::new(&system_root)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe"),
+            );
+            command
+                .args(["-NoProfile", "-File"])
+                .arg(script)
+                .arg(&child_log)
+                .arg(&release);
+            command
+        };
+        #[cfg(unix)]
+        let command = {
+            let mut command = Command::new("sh");
+            command.args(["-c", r#"
+first=1
+for response in \
+ '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]}}' \
+ '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read_file","inputSchema":{"required":["path"],"properties":{"path":{"type":"string"}},"type":"object"}}]}}' \
+ '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object","properties":{"path":{"type":"integer"}},"required":["path"]}}]}}'
+do
+  IFS= read -r line || exit 1
+  printf '%s\n' "$line" >> "$1"
+  if [ "$first" = 1 ]; then
+    while [ ! -f "$2" ]; do sleep 0.01; done
+    first=0
+  fi
+  printf '%s\n' "$response"
+done
+while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done
+"#, "schema-child"]).arg(&child_log).arg(&release);
+            command
+        };
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let callback_observed = observed.clone();
+        let proxy = deadbolt_mcp::McpStdioProxy::new(
+            command,
+            std::iter::empty::<String>(),
+            Arc::new(TestSecretBroker),
+            Arc::new(RegoEvaluator::new(
+                include_str!("../../../policies/default.rego"),
+                EnforcementMode::Enforce,
+            )),
+            Arc::new(JsonlHashChainSink::open(&audit_log).await?),
+        )
+        .with_tool_schema_verifier(move |name, digest| {
+            callback_observed
+                .lock()
+                .map_err(|error| DeadboltError::McpProxy(error.to_string()))?
+                .push((name.to_owned(), digest.to_owned()));
+            Ok(())
+        });
+        let proxy = if with_lineage {
+            proxy.with_node_signer(signer)
+        } else {
+            proxy
+        };
+        #[cfg(windows)]
+        let proxy = proxy.with_extra_child_env(HashMap::from([(
+            "SystemRoot".to_owned(),
+            std::env::var("SystemRoot")?,
+        )]));
+        let (proxy_input, mut writer) = tokio::io::duplex(8192);
+        let (reader, proxy_output) = tokio::io::duplex(8192);
+        let task = tokio::spawn(proxy.run_with_io(proxy_input, proxy_output));
+        let mut reader = BufReader::new(reader);
+        writer.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":{}}}\n").await?;
+        let mut pending_line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            reader.read_line(&mut pending_line),
+        )
+        .await??;
+        let pending_response: Value = serde_json::from_str(&pending_line)?;
+        assert_eq!(pending_response["id"], 10);
+        assert_eq!(
+            pending_response.pointer("/error/data/rule_id"),
+            Some(&json!("tool_schema_pin"))
+        );
+        tokio::fs::write(&release, b"go").await?;
+        for id in 1..=4 {
+            let request = if id < 4 {
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":{}})
+            } else {
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"read_file","arguments":{}}})
+            };
+            if id != 1 {
+                writer.write_all(format!("{request}\n").as_bytes()).await?;
+            }
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                reader.read_line(&mut line),
+            )
+            .await??;
+            let response: Value = serde_json::from_str(&line)?;
+            assert_eq!(response["id"], id);
+            if id < 3 {
+                assert!(response.get("result").is_some());
+            } else {
+                assert_eq!(
+                    response.pointer("/error/data/rule_id"),
+                    Some(&json!("tool_schema_pin"))
+                );
+            }
+        }
+        drop(writer);
+        task.await??;
+        {
+            let observations = observed.lock().map_err(|error| error.to_string())?;
+            let expected = raw_hash(
+                br#"{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"}"#,
+            );
+            assert_eq!(observations.len(), 3);
+            assert_eq!(observations[0], ("read_file".to_owned(), expected.clone()));
+            assert_eq!(observations[1], ("read_file".to_owned(), expected));
+            assert_ne!(observations[1].1, observations[2].1);
+        }
+        let forwarded = tokio::fs::read_to_string(&child_log).await?;
+        assert_eq!(forwarded.lines().count(), 3);
+        assert!(!forwarded.contains("tools/call"));
+        let entries: Vec<Value> = tokio::fs::read_to_string(&audit_log)
+            .await?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let denials: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry["rule_id"] == "tool_schema_pin")
+            .collect();
+        assert_eq!(denials.len(), 3);
+        assert!(
+            denials.iter().all(|entry| entry["decision"] == "deny"
+                && entry["session_id"].is_string() == with_lineage)
+        );
+        assert_eq!(denials[0]["tool_name"], "read_file");
+        assert_eq!(denials[2]["tool_name"], "read_file");
+        verify_audit_log(&audit_log).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn migrates_mcp_token_and_adds_response_metadata() -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let a = directory.path().join("a");

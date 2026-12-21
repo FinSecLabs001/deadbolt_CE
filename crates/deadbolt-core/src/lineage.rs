@@ -27,6 +27,46 @@ pub struct LineageSession {
     pub agent_id: String,
     sequence: u64,
     hash: String,
+    pinned_tool_schemas: BTreeMap<String, String>,
+}
+
+impl LineageSession {
+    /// Pin a tool's schema digest, rejecting any change to an existing pin.
+    pub fn pin_tool_schema(&mut self, tool_name: &str, digest: &str) -> Result<(), DeadboltError> {
+        if tool_name.trim().is_empty()
+            || digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
+            return Err(DeadboltError::McpProtocol(
+                "invalid tool schema pin".to_owned(),
+            ));
+        }
+        if self.pinned_tool_schemas.contains_key(tool_name) {
+            return self.verify_tool_schema(tool_name, digest);
+        }
+        self.pinned_tool_schemas
+            .insert(tool_name.to_owned(), digest.to_owned());
+        Ok(())
+    }
+
+    /// Verify a digest against an existing pin; missing pins are rejected.
+    pub fn verify_tool_schema(&self, tool_name: &str, digest: &str) -> Result<(), DeadboltError> {
+        match self.pinned_tool_schemas.get(tool_name) {
+            Some(pinned) if pinned == digest => Ok(()),
+            Some(_) => Err(DeadboltError::McpProtocol(format!(
+                "tool schema changed for {tool_name}"
+            ))),
+            None => Err(DeadboltError::McpProtocol(format!(
+                "tool schema is not pinned for {tool_name}"
+            ))),
+        }
+    }
+
+    pub fn pinned_schema_hash(&self, tool_name: &str) -> Option<&str> {
+        self.pinned_tool_schemas.get(tool_name).map(String::as_str)
+    }
 }
 
 impl NodeSigner {
@@ -99,6 +139,7 @@ impl NodeSigner {
                 agent_id: token.agent_id,
                 sequence: token.last_session_seq,
                 hash: token.last_event_hash,
+                pinned_tool_schemas: BTreeMap::new(),
             };
             let action = if migrating {
                 "SESSION_MIGRATED"
@@ -114,6 +155,7 @@ impl NodeSigner {
                 agent_id: Uuid::now_v7().to_string(),
                 sequence: 0,
                 hash: INITIAL_HASH.to_owned(),
+                pinned_tool_schemas: BTreeMap::new(),
             };
             self.record(
                 &mut session,
@@ -453,6 +495,30 @@ mod tests {
             Err(DeadboltError::HandoffReplayDetected(_))
         ));
         verify_audit_logs(&[log_a, log_b]).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tool_schema_pins_reject_changes_and_missing_pins()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let quota = QuotaManager::open(dir.path().join("usage.json"), QuotaMode::Community)?;
+        let signer = NodeSigner::new(
+            "node".to_owned(),
+            SigningKey::from_bytes(&[3; 32]),
+            HashMap::new(),
+            quota.state_path(),
+            dir.path().join("nonces.json"),
+        )?;
+        let sink = JsonlHashChainSink::open(dir.path().join("audit.jsonl")).await?;
+        let mut session = signer.begin(None, &sink, "mcp").await?;
+        let digest = "a".repeat(64);
+        assert!(session.verify_tool_schema("tool", &digest).is_err());
+        assert!(session.pin_tool_schema("tool", "invalid").is_err());
+        session.pin_tool_schema("tool", &digest)?;
+        session.pin_tool_schema("tool", &digest)?;
+        assert!(session.pin_tool_schema("tool", &"b".repeat(64)).is_err());
+        assert_eq!(session.pinned_schema_hash("tool"), Some(digest.as_str()));
         Ok(())
     }
 

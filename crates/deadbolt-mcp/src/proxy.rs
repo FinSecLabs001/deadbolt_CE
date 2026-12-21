@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     future::Future,
     path::{Path, PathBuf},
@@ -91,6 +91,23 @@ type ChildStartupVerifier = Box<
         + Sync,
 >;
 
+type ToolSchemaVerifier = Arc<dyn Fn(&str, &str) -> Result<(), DeadboltError> + Send + Sync>;
+
+#[derive(Default)]
+struct SchemaState {
+    pins: BTreeMap<String, String>,
+    blocked: BTreeSet<String>,
+    compromised: bool,
+    pending: HashMap<String, PendingSchemaResponse>,
+    inflight: HashSet<String>,
+}
+
+struct PendingSchemaResponse {
+    session: Option<Arc<Mutex<LineageSession>>>,
+    audit: Arc<dyn AuditSink>,
+    entry: AuditEntry,
+}
+
 pub struct McpStdioProxy {
     command: Command,
     extra_child_env: HashMap<String, String>,
@@ -108,6 +125,7 @@ pub struct McpStdioProxy {
     launch_resolution: Option<ChildResolution>,
     risk_signal_verifier: Option<Arc<RiskSignalVerifier>>,
     risk_signals_required: bool,
+    tool_schema_verifier: Option<ToolSchemaVerifier>,
 }
 
 #[derive(Clone, Debug)]
@@ -149,6 +167,7 @@ impl McpStdioProxy {
             launch_resolution: None,
             risk_signal_verifier: None,
             risk_signals_required: false,
+            tool_schema_verifier: None,
         }
     }
 
@@ -181,6 +200,15 @@ impl McpStdioProxy {
 
     pub fn with_node_signer(mut self, signer: Arc<NodeSigner>) -> Self {
         self.node_signer = Some(signer);
+        self
+    }
+
+    /// Inspect each canonical input-schema digest before accepting a tools/list response.
+    pub fn with_tool_schema_verifier<F>(mut self, verifier: F) -> Self
+    where
+        F: Fn(&str, &str) -> Result<(), DeadboltError> + Send + Sync + 'static,
+    {
+        self.tool_schema_verifier = Some(Arc::new(verifier));
         self
     }
 
@@ -319,9 +347,20 @@ impl McpStdioProxy {
         let relay_output = Arc::clone(&output);
         let pending_tokens = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
         let relay_tokens = Arc::clone(&pending_tokens);
-        let signer_enabled = self.node_signer.is_some();
+        let schema_state = Arc::new(Mutex::new(SchemaState::default()));
+        let relay_schemas = Arc::clone(&schema_state);
+        let schema_verifier = self.tool_schema_verifier.clone();
+        let relay_signer = self.node_signer.clone();
         let mut relay_task = tokio::spawn(async move {
-            relay_child_stdout(child_stdout, relay_output, relay_tokens, signer_enabled).await
+            relay_child_stdout(
+                child_stdout,
+                relay_output,
+                relay_tokens,
+                relay_signer,
+                relay_schemas,
+                schema_verifier,
+            )
+            .await
         });
         let base_audit = Arc::clone(&self.audit_sink);
         let mut current_session: Option<Arc<Mutex<LineageSession>>> = None;
@@ -510,6 +549,33 @@ impl McpStdioProxy {
                 self.request_mutator
                     .sanitize_mcp_call(&mut request.params)
                     .await?;
+                if let Ok(McpOperation::ToolCall(params)) = request.operation() {
+                    let state = schema_state.lock().await;
+                    let denied = state.compromised
+                        || !state.pending.is_empty()
+                        || state.blocked.contains(&params.name);
+                    drop(state);
+                    if denied {
+                        let mut intent = intent_for_request(
+                            Uuid::new_v4(),
+                            "call",
+                            &params.name,
+                            params.arguments,
+                            &input_line,
+                        );
+                        intent.tool_name = Some(params.name);
+                        self.deny_request(
+                            &request,
+                            &intent,
+                            "tool_schema_pin",
+                            "tool schema verification failed or is pending".to_owned(),
+                            None,
+                            &output,
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
             }
             let forward = self
                 .handle_request(
@@ -556,6 +622,47 @@ impl McpStdioProxy {
                         .await?;
                         continue;
                     }
+                    let params = match request.operation() {
+                        Ok(McpOperation::ToolCall(params)) => params,
+                        _ => {
+                            return Err(DeadboltError::McpProtocol(
+                                "mutated tools/call is invalid".to_owned(),
+                            ));
+                        }
+                    };
+                    let state = schema_state.lock().await;
+                    let denied = state.compromised
+                        || !state.pending.is_empty()
+                        || state.blocked.contains(&params.name);
+                    drop(state);
+                    if denied {
+                        let mut intent = intent_for_request(
+                            Uuid::new_v4(),
+                            "call",
+                            &params.name,
+                            params.arguments,
+                            &input_line,
+                        );
+                        intent.tool_name = Some(params.name);
+                        self.deny_request(
+                            &request,
+                            &intent,
+                            "tool_schema_pin",
+                            "tool schema verification failed or is pending".to_owned(),
+                            None,
+                            &output,
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+                if let Some(id) = &request.id {
+                    let mut state = schema_state.lock().await;
+                    if state.inflight.len() >= 10_000 || !state.inflight.insert(id.to_string()) {
+                        return Err(DeadboltError::McpProtocol(
+                            "too many pending requests or duplicate request ID".to_owned(),
+                        ));
+                    }
                 }
                 if let Some(session) = &self.active_lineage {
                     if matches!(request.method.as_str(), "initialize" | "tools/call") {
@@ -592,6 +699,20 @@ impl McpStdioProxy {
                         }
                         pending.insert(id.to_string(), token);
                     }
+                }
+                if request.method == "tools/list"
+                    && let Some(id) = &request.id
+                {
+                    let mut state = schema_state.lock().await;
+                    let intent = intent_for_passthrough(&request, Uuid::new_v4(), &input_line);
+                    state.pending.insert(
+                        id.to_string(),
+                        PendingSchemaResponse {
+                            session: self.active_lineage.clone(),
+                            audit: self.audit_sink.clone(),
+                            entry: self.audit_entry(&intent, "deny", Some("tool_schema_pin"), None),
+                        },
+                    );
                 }
                 if request.params != original_params.0 {
                     let mut frame: Value =
@@ -1022,7 +1143,9 @@ async fn relay_child_stdout<W>(
     child_stdout: tokio::process::ChildStdout,
     parent_output: Arc<Mutex<W>>,
     pending_tokens: Arc<Mutex<HashMap<String, Value>>>,
-    signer_enabled: bool,
+    signer: Option<Arc<NodeSigner>>,
+    schema_state: Arc<Mutex<SchemaState>>,
+    schema_verifier: Option<ToolSchemaVerifier>,
 ) -> Result<(), DeadboltError>
 where
     W: AsyncWrite + Unpin + Send,
@@ -1037,24 +1160,60 @@ where
         if bytes_read == 0 {
             return Ok(());
         }
-        if signer_enabled {
-            let mut frame: Value = serde_json::from_slice(&line).map_err(|error| {
+        let parsed = serde_json::from_slice::<Value>(&line);
+        if signer.is_some() || !schema_state.lock().await.pending.is_empty() || parsed.is_ok() {
+            let mut frame: Value = parsed.map_err(|error| {
                 DeadboltError::McpProtocol(format!("invalid child response: {error}"))
             })?;
             if frame.get("result").is_some() || frame.get("error").is_some() {
-                let id = frame.get("id").ok_or_else(|| {
-                    DeadboltError::McpProtocol("child response has no ID".to_owned())
-                })?;
-                let token = pending_tokens
-                    .lock()
-                    .await
-                    .remove(&id.to_string())
+                let id = frame
+                    .get("id")
                     .ok_or_else(|| {
-                        DeadboltError::McpProtocol(
-                            "child response has no matching session".to_owned(),
-                        )
-                    })?;
-                attach_response_token(&mut frame, token)?;
+                        DeadboltError::McpProtocol("child response has no ID".to_owned())
+                    })?
+                    .clone();
+                let mut state = schema_state.lock().await;
+                state.inflight.remove(&id.to_string());
+                let mut replacement_token = None;
+                if let Some(pending) = state.pending.remove(&id.to_string())
+                    && frame.get("result").is_some()
+                    && inspect_tool_schemas(
+                        &frame,
+                        &mut state,
+                        pending.session.as_ref(),
+                        schema_verifier.as_ref(),
+                    )
+                    .await
+                    .is_err()
+                {
+                    pending.audit.record(pending.entry).await?;
+                    if let (Some(signer), Some(session)) = (&signer, &pending.session) {
+                        replacement_token = Some(
+                            serde_json::to_value(signer.issue(&*session.lock().await)?)
+                                .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?,
+                        );
+                    }
+                    frame = serde_json::to_value(JsonRpcResponse::error(
+                        id.clone(),
+                        -32001,
+                        "tool schema verification failed",
+                        Some(json!({"rule_id": "tool_schema_pin"})),
+                    ))
+                    .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
+                }
+                drop(state);
+                if signer.is_some() {
+                    let original_token = pending_tokens
+                        .lock()
+                        .await
+                        .remove(&id.to_string())
+                        .ok_or_else(|| {
+                            DeadboltError::McpProtocol(
+                                "child response has no matching session".to_owned(),
+                            )
+                        })?;
+                    attach_response_token(&mut frame, replacement_token.unwrap_or(original_token))?;
+                }
                 line = serde_json::to_vec(&frame)
                     .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
                 line.push(b'\n');
@@ -1067,6 +1226,89 @@ where
         output.flush().await.map_err(|error| {
             DeadboltError::McpProxy(format!("could not flush relayed child stdout: {error}"))
         })?;
+    }
+}
+
+async fn inspect_tool_schemas(
+    frame: &Value,
+    state: &mut SchemaState,
+    session: Option<&Arc<Mutex<LineageSession>>>,
+    verifier: Option<&ToolSchemaVerifier>,
+) -> Result<(), DeadboltError> {
+    let tools = frame.pointer("/result/tools").and_then(Value::as_array);
+    let Some(tools) = tools else {
+        state.compromised = true;
+        return Err(DeadboltError::McpProtocol(
+            "invalid tools/list result".to_owned(),
+        ));
+    };
+    let mut schemas = BTreeMap::new();
+    for tool in tools {
+        let Some(name) = tool
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            state.compromised = true;
+            return Err(DeadboltError::McpProtocol("invalid tool name".to_owned()));
+        };
+        let Some(schema) = tool.get("inputSchema").filter(|schema| schema.is_object()) else {
+            state.compromised = true;
+            return Err(DeadboltError::McpProtocol(
+                "invalid tool input schema".to_owned(),
+            ));
+        };
+        let canonical = serde_json::to_vec(&canonical_schema(schema)).map_err(|error| {
+            DeadboltError::McpProtocol(format!("could not serialize tool schema: {error}"))
+        })?;
+        if schemas
+            .insert(name.to_owned(), hex::encode(Sha256::digest(canonical)))
+            .is_some()
+        {
+            state.compromised = true;
+            return Err(DeadboltError::McpProtocol("duplicate tool name".to_owned()));
+        }
+    }
+    let mut rejected = false;
+    for (name, digest) in schemas {
+        let changed = state.pins.get(&name).is_some_and(|pin| pin != &digest);
+        let callback_rejected = verifier.is_some_and(|callback| callback(&name, &digest).is_err());
+        let lineage_rejected = if let Some(session) = session {
+            session
+                .lock()
+                .await
+                .pin_tool_schema(&name, &digest)
+                .is_err()
+        } else {
+            false
+        };
+        if changed || callback_rejected || lineage_rejected || state.blocked.contains(&name) {
+            state.blocked.insert(name);
+            rejected = true;
+        } else {
+            state.pins.entry(name).or_insert(digest);
+        }
+    }
+    if rejected {
+        Err(DeadboltError::McpProtocol(
+            "tool schema verification failed".to_owned(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn canonical_schema(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let sorted: BTreeMap<_, _> = map
+                .iter()
+                .map(|(key, value)| (key.clone(), canonical_schema(value)))
+                .collect();
+            Value::Object(sorted.into_iter().collect())
+        }
+        Value::Array(values) => Value::Array(values.iter().map(canonical_schema).collect()),
+        _ => value.clone(),
     }
 }
 
@@ -1559,11 +1801,50 @@ fn collect_files(root: &Path, directory: &Path, files: &mut Vec<(PathBuf, PathBu
 #[cfg(test)]
 mod tests {
     use super::{
-        resolve_child_command, resolve_child_directory, resource_from_tool_arguments, tool_action,
+        SchemaState, ToolSchemaVerifier, inspect_tool_schemas, resolve_child_command,
+        resolve_child_directory, resource_from_tool_arguments, tool_action,
     };
+    use deadbolt_core::DeadboltError;
     use serde_json::json;
-    use std::path::Path;
+    use std::{path::Path, sync::Arc};
     use tokio::process::Command;
+
+    #[tokio::test]
+    async fn schema_callback_rejection_and_malformed_lists_fail_closed() {
+        let verifier: ToolSchemaVerifier =
+            Arc::new(|_, _| Err(DeadboltError::McpProtocol("rejected".to_owned())));
+        let frame = json!({"result":{"tools":[{"name":"tool","inputSchema":{"type":"object"}}]}});
+        let mut state = SchemaState::default();
+        assert!(
+            inspect_tool_schemas(&frame, &mut state, None, Some(&verifier))
+                .await
+                .is_err()
+        );
+        assert!(state.blocked.contains("tool"));
+        assert!(
+            inspect_tool_schemas(&frame, &mut state, None, None)
+                .await
+                .is_err()
+        );
+        let malformed = json!({"result":{"tools":[{"name":"other"}]}});
+        assert!(
+            inspect_tool_schemas(&malformed, &mut state, None, None)
+                .await
+                .is_err()
+        );
+        assert!(state.compromised);
+        let mut duplicate_state = SchemaState::default();
+        let duplicate = json!({"result":{"tools":[
+            {"name":"same","inputSchema":{}},
+            {"name":"same","inputSchema":{}}
+        ]}});
+        assert!(
+            inspect_tool_schemas(&duplicate, &mut duplicate_state, None, None)
+                .await
+                .is_err()
+        );
+        assert!(duplicate_state.compromised);
+    }
 
     #[test]
     fn maps_tool_name_and_path_to_policy_inputs() {
