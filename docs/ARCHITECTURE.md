@@ -404,20 +404,34 @@ schema quarantines that tool for the remaining connection, and a malformed
 list quarantines all tools. Rejections are audited, including subsequent denied
 calls; calls and handoffs are denied while any list response is outstanding.
 
-`with_required_tool_schema_pins(true)` denies and audits unpinned tool calls,
-including calls redirected by a request mutator. It defaults to false for CE
-compatibility. Without lineage the pin scope is the stdio connection. With
-lineage, signed handoff tokens carry the session's pins, and response tokens are
-issued after response inspection. A token that would discard pins already known
-to the current live session is rejected. Empty pin maps are omitted from signed
-claims for compatibility with earlier tokens.
+`with_required_tool_schema_pins(true)` denies and audits tool calls unless the
+current connection has accepted and most recently observed the tool's pinned
+schema. With lineage enabled, that digest must also match the active session
+pin, including after a handoff; the new connection must first obtain a matching
+`tools/list` result. Calls redirected by a request mutator are checked again.
+The mode defaults to false for CE compatibility. Without lineage the pin scope
+is the stdio connection. Signed handoff tokens carry session pins, and response
+tokens are issued after response inspection. A token that would discard pins
+already known to the current live session is rejected. Empty pin maps are
+omitted from signed claims for compatibility with earlier tokens.
+
+The optional `with_tool_schema_audit_hook` asynchronously receives
+`ToolSchemaPinEvent` with session ID, tool name, optional approved and observed
+digests, and an outcome for pinning, verification or rejection. Events for
+successful lists are emitted after the entire list is accepted; failed lists
+emit events only for rejected tools. A verified call emits one event immediately
+before forwarding, after mutation checks. The hook is awaited and a failure is
+audited and terminates the proxy without forwarding the call or list response.
+The hook is responsible for persisting or signing its own checkpoints.
+List-event hooks run while schema processing is serialized; they must not wait
+for another request on the same proxy connection.
 
 Only advertised input schemas are covered, not descriptions, output schemas, or
 unannounced server-side changes. Quarantine is connection-local and is not
 carried by handoff tokens. Tokens are snapshots: independent connections can
-still resume an older, unconsumed token until it expires, and a restored pin does
-not attest that a new child currently serves that schema. Cross-node rollback
-prevention and revalidation on handoff require external coordination.
+still resume an older, unconsumed token until it expires. Cross-node rollback
+prevention requires external coordination. Revalidation checks advertised
+definitions, not changes that the child does not disclose in `tools/list`.
 
 ### C. HTTP request, SSRF/policy checks, upstream, and audit
 
