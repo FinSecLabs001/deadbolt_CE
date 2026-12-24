@@ -119,7 +119,7 @@ pub struct ArgumentConstraint {
     pub in_values: Option<Vec<Value>>,
     #[serde(default)]
     pub regex: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "notContains")]
     pub not_contains: Option<String>,
 }
 
@@ -540,6 +540,31 @@ spec:
         assert!(rego.contains("regex.match(\"^/safe/\", input.resource)"));
         assert!(rego.contains("input.parameters[\"account\"] in [3,5]"));
         Ok(())
+    }
+
+    #[test]
+    fn compiles_not_contains_spellings() -> Result<(), Box<dyn std::error::Error>> {
+        for spelling in ["not_contains", "notContains"] {
+            let yaml = VALID_POLICY.replace(
+                "          regex: \"^safe/\"",
+                &format!("          {spelling}: \"forbidden\""),
+            );
+
+            let rego = compile_yaml(&yaml)?;
+
+            assert!(rego.contains("not contains(input.parameters[\"path\"], \"forbidden\")"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unknown_argument_constraint_fields() {
+        let yaml = VALID_POLICY.replace(
+            "          regex: \"^safe/\"",
+            "          notContainz: \"forbidden\"",
+        );
+
+        assert!(matches!(compile_yaml(&yaml), Err(CompilerError::Yaml(_))));
     }
 
     #[test]

@@ -291,7 +291,7 @@ for the applicable Apache License, Version 2.0 terms.
 
 ## Links
 
-- [Deadbolt site](https://deadboltsec.tech)
-- [Management console](https://deadboltsec.tech/console)
+- [Deadbolt site](https://dboltsec.tech)
+- [Management console](https://app.dboltsec.tech)
 
 Copyright © 2026 FinSec Labs Ltd. Licensed under the Apache License, Version 2.0.
