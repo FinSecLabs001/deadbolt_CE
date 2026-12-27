@@ -942,7 +942,7 @@ echo {"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","description
         command
     };
     #[cfg(unix)]
-    let mut command = {
+    let command = {
         let mut command = Command::new("sh");
         command.args([
             "-c",
