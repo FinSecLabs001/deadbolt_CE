@@ -11,11 +11,11 @@ use std::{
 use async_trait::async_trait;
 use chrono::Utc;
 use deadbolt_core::{
-    AuditEntry, AuditSink, CanonicalIntent, CircuitBreaker, DeadboltError, FilePathGuard,
-    LineageSession, NodeSigner, NoopRequestMutator, PolicyDecision, PolicyEvaluator, QuotaManager,
-    RequestMutator, ResponseScanner, RiskSignalEnvelope, RiskSignalVerifier, SecretBroker,
-    SessionHandoffToken, ToolMetadataSanitizer, ToolNameGuard, VerifiedRiskSignals,
-    sanitize_policy_reason,
+    AuditEntry, AuditSink, CanonicalIntent, CircuitBreaker, CircuitObservation, DeadboltError,
+    EnforcementMode, FilePathGuard, LineageSession, NodeSigner, NoopRequestMutator, PolicyDecision,
+    PolicyEvaluator, QuotaManager, RequestMutator, ResponseContext, ResponseObserver,
+    ResponseScanner, RiskSignalEnvelope, RiskSignalVerifier, SecretBroker, SessionHandoffToken,
+    ToolMetadataSanitizer, ToolNameGuard, VerifiedRiskSignals, sanitize_policy_reason,
 };
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
@@ -112,6 +112,8 @@ struct ResponseHooks {
     sanitizer: ToolMetadataSanitizer,
     name_guard: ToolNameGuard,
     circuit_breaker: Arc<CircuitBreaker>,
+    observer: Option<Arc<dyn ResponseObserver>>,
+    mode: EnforcementMode,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -174,6 +176,22 @@ struct SchemaState {
     pending: HashMap<String, PendingSchemaResponse>,
     inflight: HashSet<String>,
     probes: HashMap<String, oneshot::Sender<Value>>,
+    read_only_tools: HashSet<String>,
+    accounting: HashMap<String, PendingAccounting>,
+}
+
+struct PendingAccounting {
+    session_id: String,
+    request_bytes: u64,
+    is_tool_call: bool,
+    audit: Arc<dyn AuditSink>,
+    entry: AuditEntry,
+}
+
+struct RequestContext<'a> {
+    session_id: &'a str,
+    is_mutation: bool,
+    circuit: Option<&'a CircuitObservation>,
 }
 
 struct PendingSchemaResponse {
@@ -306,6 +324,8 @@ pub struct McpStdioProxy {
     metadata_sanitizer: ToolMetadataSanitizer,
     tool_name_guard: ToolNameGuard,
     circuit_breaker: Arc<CircuitBreaker>,
+    response_observer: Option<Arc<dyn ResponseObserver>>,
+    read_only_tools: HashSet<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -359,6 +379,8 @@ impl McpStdioProxy {
                 deadbolt_core::CircuitBreakerConfig::default(),
                 false,
             )),
+            response_observer: None,
+            read_only_tools: HashSet::new(),
         }
     }
 
@@ -450,6 +472,17 @@ impl McpStdioProxy {
 
     pub fn with_response_scanner(mut self, scanner: ResponseScanner) -> Self {
         self.response_scanner = scanner;
+        self
+    }
+
+    pub fn with_response_observer(mut self, observer: Arc<dyn ResponseObserver>) -> Self {
+        self.response_observer = Some(observer);
+        self
+    }
+
+    /// Mark operator-approved tool names read-only even before catalog discovery.
+    pub fn with_read_only_tools(mut self, tools: impl IntoIterator<Item = String>) -> Self {
+        self.read_only_tools = tools.into_iter().collect();
         self
     }
 
@@ -601,6 +634,12 @@ impl McpStdioProxy {
             sanitizer: self.metadata_sanitizer.clone(),
             name_guard: self.tool_name_guard.clone(),
             circuit_breaker: Arc::clone(&self.circuit_breaker),
+            observer: self.response_observer.clone(),
+            mode: if self.policy_evaluator.shadow_mode() {
+                EnforcementMode::Shadow
+            } else {
+                EnforcementMode::Enforce
+            },
         };
         let mut relay_task = tokio::spawn(async move {
             relay_child_stdout(
@@ -877,6 +916,31 @@ impl McpStdioProxy {
                     continue;
                 }
             }
+            let request_bytes = input_line.len() as u64;
+            let session_id = match &self.active_lineage {
+                Some(session) => session.lock().await.session_id.to_string(),
+                None => "process-scoped".to_owned(),
+            };
+            let is_mutation = match request.operation() {
+                Ok(McpOperation::ToolCall(params)) => {
+                    !self.read_only_tools.contains(&params.name)
+                        && !schema_state
+                            .lock()
+                            .await
+                            .read_only_tools
+                            .contains(&params.name)
+                }
+                _ => false,
+            };
+            let circuit = if request.method == "tools/call" {
+                Some(self.circuit_breaker.inspect_request(
+                    Some(&session_id),
+                    request_bytes,
+                    is_mutation,
+                ))
+            } else {
+                None
+            };
             let forward = self
                 .handle_request(
                     &request,
@@ -884,6 +948,11 @@ impl McpStdioProxy {
                     &output,
                     &path_guard,
                     verified_risk.as_ref(),
+                    RequestContext {
+                        session_id: &session_id,
+                        is_mutation,
+                        circuit: circuit.as_ref(),
+                    },
                 )
                 .await?;
             if let Some(meta) = request
@@ -1037,6 +1106,11 @@ impl McpStdioProxy {
                             ));
                         }
                     };
+                    if !is_mutation && params.name != original_tool.name {
+                        return Err(DeadboltError::McpProtocol(
+                            "read-only tool name changed during mutation".to_owned(),
+                        ));
+                    }
                     if self.require_pinned_tool_schemas && params.name != original_tool.name {
                         let mut intent = intent_for_request(
                             Uuid::new_v4(),
@@ -1157,15 +1231,11 @@ impl McpStdioProxy {
                         Some(session) => Some(session.lock().await.session_id.to_string()),
                         None => None,
                     };
-                    let circuit = self.circuit_breaker.inspect_request(
-                        explicit_session.as_deref(),
-                        input_line.len() as u64,
-                        true,
-                    );
-                    if circuit.rule.rule_id().is_some()
-                        && !self.circuit_breaker.shadow_mode()
-                        && circuit.cooldown_active
-                    {
+                    let circuit = circuit.as_ref().ok_or_else(|| {
+                        DeadboltError::McpProxy("missing circuit observation".to_owned())
+                    })?;
+                    if circuit.rule.rule_id().is_some() {
+                        let shadow = self.circuit_breaker.shadow_mode();
                         let entry = AuditEntry {
                             timestamp: Utc::now(),
                             request_id: Uuid::new_v4(),
@@ -1179,10 +1249,17 @@ impl McpStdioProxy {
                             ),
                             action: "tools/call.circuit_breaker".to_owned(),
                             resource: "mcp://tools/call".to_owned(),
-                            decision: "deny".to_owned(),
+                            decision: if shadow { "shadow_deny" } else { "deny" }.to_owned(),
                             rule_id: circuit.rule.rule_id().map(str::to_owned),
                             schema_version: Some("0.1.0".to_owned()),
-                            reason: Some("circuit breaker tripped".to_owned()),
+                            reason: Some(
+                                if shadow {
+                                    "would_block"
+                                } else {
+                                    "circuit breaker tripped"
+                                }
+                                .to_owned(),
+                            ),
                             raw_context_hash: None,
                             risk_signal_status: None,
                             risk_signal_key_id: None,
@@ -1216,19 +1293,43 @@ impl McpStdioProxy {
                             cooldown_active: Some(circuit.cooldown_active),
                         };
                         self.audit_sink.record(entry).await?;
-                        self.write_error(
-                            &output,
-                            request.id.clone().unwrap_or(Value::Null),
-                            -32028,
-                            "circuit breaker tripped",
-                            Some(json!({"rule_id": circuit.rule.rule_id()})),
-                        )
-                        .await?;
-                        continue;
-                    }
-                    if circuit.rule.rule_id().is_some() && self.circuit_breaker.shadow_mode() {
+                        if !shadow {
+                            if let Some(id) = &request.id {
+                                schema_state.lock().await.inflight.remove(&id.to_string());
+                                pending_tokens.lock().await.remove(&id.to_string());
+                            }
+                            if request.id.is_some() {
+                                self.write_error(
+                                    &output,
+                                    response_id(&request),
+                                    -32028,
+                                    "circuit breaker tripped",
+                                    Some(json!({"rule_id": circuit.rule.rule_id()})),
+                                )
+                                .await?;
+                            }
+                            continue;
+                        }
                         tracing::warn!("Would Have Blocked MCP tool call circuit breaker");
                     }
+                }
+                if let Some(id) = &request.id {
+                    let intent = intent_for_passthrough(&request, Uuid::new_v4(), &input_line);
+                    schema_state.lock().await.accounting.insert(
+                        id.to_string(),
+                        PendingAccounting {
+                            session_id,
+                            request_bytes,
+                            is_tool_call: request.method == "tools/call",
+                            audit: self.audit_sink.clone(),
+                            entry: self.audit_entry(
+                                &intent,
+                                "deny",
+                                Some("CIRCUIT_BREAKER_VOLUME"),
+                                None,
+                            ),
+                        },
+                    );
                 }
                 child_stdin.write_all(&input_line).await.map_err(|error| {
                     DeadboltError::McpProxy(format!(
@@ -1370,6 +1471,7 @@ impl McpStdioProxy {
         output: &Arc<Mutex<W>>,
         path_guard: &FilePathGuard,
         risk_signals: Option<&VerifiedRiskSignals>,
+        context: RequestContext<'_>,
     ) -> Result<Option<Option<Value>>, DeadboltError>
     where
         W: AsyncWrite + Unpin + Send,
@@ -1462,6 +1564,9 @@ impl McpStdioProxy {
                 );
                 attach_risk_signals(&mut intent, risk_signals);
                 intent.tool_name = Some(params.name);
+                intent.verified_session_id = Some(context.session_id.to_owned());
+                intent.is_mutation = Some(context.is_mutation);
+                intent.circuit_observation = context.circuit.cloned();
                 Ok(self
                     .authorize_request(request, intent, output)
                     .await?
@@ -1476,6 +1581,8 @@ impl McpStdioProxy {
                     raw_request,
                 );
                 attach_risk_signals(&mut intent, risk_signals);
+                intent.verified_session_id = Some(context.session_id.to_owned());
+                intent.is_mutation = Some(false);
                 Ok(self
                     .authorize_request(request, intent, output)
                     .await?
@@ -1878,6 +1985,12 @@ where
         if bytes_read == 0 {
             return Ok(());
         }
+        let response_bytes = line
+            .strip_suffix(b"\n")
+            .unwrap_or(&line)
+            .strip_suffix(b"\r")
+            .unwrap_or_else(|| line.strip_suffix(b"\n").unwrap_or(&line))
+            .len() as u64;
         let parsed = serde_json::from_slice::<Value>(&line);
         if signer.is_some() || !schema_state.lock().await.pending.is_empty() || parsed.is_ok() {
             let mut frame: Value = parsed.map_err(|error| {
@@ -1982,6 +2095,7 @@ where
                         response_hooks.audit_sink.record(entry).await?;
                     }
                 }
+                let catalog_response = state.pending.contains_key(&id.to_string());
                 if let Some(pending) = state.pending.remove(&id.to_string())
                     && frame.get("result").is_some()
                     && let Err(failure) = inspect_tool_schemas(
@@ -2013,10 +2127,28 @@ where
                         }
                     }
                 }
+                if catalog_response
+                    && let Some(tools) = frame.pointer("/result/tools").and_then(Value::as_array)
+                {
+                    for tool in tools {
+                        if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                            if tool.pointer("/annotations/readOnlyHint") == Some(&Value::Bool(true))
+                            {
+                                state.read_only_tools.insert(name.to_owned());
+                            } else {
+                                state.read_only_tools.remove(name);
+                            }
+                        }
+                    }
+                }
+                let accounting = state.accounting.remove(&id.to_string());
                 drop(state);
                 let scan_payload = serde_json::to_vec(&frame)
                     .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
-                if frame.get("result").is_some() {
+                if accounting
+                    .as_ref()
+                    .is_some_and(|pending| pending.is_tool_call)
+                {
                     let explicit_session =
                         pending_tokens.lock().await.get(&id.to_string()).cloned();
                     let session_id = if let Some(session) = explicit_session {
@@ -2027,10 +2159,8 @@ where
                     let circuit = response_hooks
                         .circuit_breaker
                         .inspect_response(session_id.as_deref(), scan_payload.len() as u64);
-                    if circuit.rule.rule_id().is_some()
-                        && !response_hooks.circuit_breaker.shadow_mode()
-                        && circuit.cooldown_active
-                    {
+                    if circuit.rule.rule_id().is_some() {
+                        let shadow = response_hooks.circuit_breaker.shadow_mode();
                         let entry = AuditEntry {
                             timestamp: Utc::now(),
                             request_id: Uuid::new_v4(),
@@ -2039,10 +2169,17 @@ where
                             tool_name: None,
                             action: "tools/call.response.circuit_breaker".to_owned(),
                             resource: "mcp://tools/call".to_owned(),
-                            decision: "deny".to_owned(),
+                            decision: if shadow { "shadow_deny" } else { "deny" }.to_owned(),
                             rule_id: circuit.rule.rule_id().map(str::to_owned),
                             schema_version: Some("0.1.0".to_owned()),
-                            reason: Some("circuit breaker tripped".to_owned()),
+                            reason: Some(
+                                if shadow {
+                                    "would_block"
+                                } else {
+                                    "circuit breaker tripped"
+                                }
+                                .to_owned(),
+                            ),
                             raw_context_hash: None,
                             risk_signal_status: None,
                             risk_signal_key_id: None,
@@ -2076,17 +2213,17 @@ where
                             cooldown_active: Some(circuit.cooldown_active),
                         };
                         response_hooks.audit_sink.record(entry).await?;
-                        frame = serde_json::to_value(JsonRpcResponse::error(
-                            id.clone(),
-                            -32028,
-                            "circuit breaker tripped",
-                            Some(json!({"rule_id": circuit.rule.rule_id()})),
-                        ))
-                        .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
-                    } else if circuit.rule.rule_id().is_some()
-                        && response_hooks.circuit_breaker.shadow_mode()
-                    {
-                        tracing::warn!("Would Have Blocked MCP tool response circuit breaker");
+                        if !shadow {
+                            frame = serde_json::to_value(JsonRpcResponse::error(
+                                id.clone(),
+                                -32028,
+                                "circuit breaker tripped",
+                                Some(json!({"rule_id": circuit.rule.rule_id()})),
+                            ))
+                            .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
+                        } else {
+                            tracing::warn!("Would Have Blocked MCP tool response circuit breaker");
+                        }
                     }
                 }
                 let scan = response_hooks.scanner.inspect(&scan_payload);
@@ -2156,11 +2293,44 @@ where
                             Some(json!({"rule_id": "inbound_response_scanner"})),
                         ))
                         .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
-                    } else if response_hooks.scanner.action()
-                        != deadbolt_core::ResponsePolicyAction::Shadow
+                    } else if frame.get("result").is_some()
+                        && response_hooks.scanner.action()
+                            != deadbolt_core::ResponsePolicyAction::Shadow
                     {
                         frame = serde_json::from_slice::<Value>(&scan.payload)
                             .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
+                    }
+                }
+                if let (Some(observer), Some(accounting)) = (&response_hooks.observer, accounting) {
+                    let context = ResponseContext {
+                        verified_session_id: &accounting.session_id,
+                        request_bytes: accounting.request_bytes,
+                        response_bytes,
+                        enforcement_mode: response_hooks.mode,
+                    };
+                    if observer.on_response(&context).await? {
+                        let shadow = response_hooks.mode == EnforcementMode::Shadow;
+                        let mut entry = accounting.entry;
+                        entry.action = "mcp_response.circuit_breaker".to_owned();
+                        entry.decision = if shadow { "shadow_deny" } else { "deny" }.to_owned();
+                        entry.reason = Some(
+                            if shadow {
+                                "would_block"
+                            } else {
+                                "response volume exceeded"
+                            }
+                            .to_owned(),
+                        );
+                        accounting.audit.record(entry).await?;
+                        if !shadow {
+                            frame = serde_json::to_value(JsonRpcResponse::error(
+                                id.clone(),
+                                -32028,
+                                "circuit breaker tripped",
+                                Some(json!({"rule_id": "CIRCUIT_BREAKER_VOLUME"})),
+                            ))
+                            .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
+                        }
                     }
                 }
                 if let Some(signer) = &signer {
@@ -2416,6 +2586,9 @@ fn intent_for_request(
         child_resolution_status: None,
         child_executable: None,
         child_arg_count: None,
+        verified_session_id: None,
+        is_mutation: None,
+        circuit_observation: None,
     }
 }
 

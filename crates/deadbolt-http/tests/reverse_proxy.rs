@@ -19,8 +19,9 @@ use axum::{
 use deadbolt_core::{
     AuditSink, CanonicalIntent, DeadboltError, EnforcementMode, HttpMutationContext,
     JsonlHashChainSink, NodeSigner, NoopRequestMutator, PolicyDecision, PolicyEvaluator,
-    QuotaManager, QuotaMode, RegoEvaluator, RequestMutator, RiskSignalEnvelope, RiskSignalVerifier,
-    SecretBroker, SessionHandoffToken, verify_audit_log, verify_audit_logs,
+    QuotaManager, QuotaMode, RegoEvaluator, RequestMutator, ResponseContext, ResponseObserver,
+    RiskSignalEnvelope, RiskSignalVerifier, SecretBroker, SessionHandoffToken, verify_audit_log,
+    verify_audit_logs,
 };
 use deadbolt_http::{HttpProxyConfig, HttpReverseProxy, SecretHeaderMapping};
 use ed25519_dalek::SigningKey;
@@ -36,6 +37,208 @@ use tokio::{
 };
 use tower::ServiceExt;
 use uuid::Uuid;
+
+struct CapturingEvaluator {
+    intents: Arc<tokio::sync::Mutex<Vec<CanonicalIntent>>>,
+    mode: EnforcementMode,
+}
+
+#[async_trait]
+impl PolicyEvaluator for CapturingEvaluator {
+    async fn evaluate(&self, intent: &CanonicalIntent) -> Result<PolicyDecision, DeadboltError> {
+        self.intents.lock().await.push(intent.clone());
+        Ok(PolicyDecision::Allow {
+            rule_id: "test".to_owned(),
+        })
+    }
+
+    fn shadow_mode(&self) -> bool {
+        self.mode == EnforcementMode::Shadow
+    }
+}
+
+#[derive(Default)]
+struct CapturingObserver(tokio::sync::Mutex<Vec<(String, u64, u64, EnforcementMode)>>);
+
+#[async_trait]
+impl ResponseObserver for CapturingObserver {
+    async fn on_response(&self, context: &ResponseContext<'_>) -> Result<bool, DeadboltError> {
+        self.0.lock().await.push((
+            context.verified_session_id.to_owned(),
+            context.request_bytes,
+            context.response_bytes,
+            context.enforcement_mode,
+        ));
+        Ok(true)
+    }
+}
+
+struct NonBlockingObserver(Arc<CapturingObserver>);
+
+#[async_trait]
+impl ResponseObserver for NonBlockingObserver {
+    async fn on_response(&self, context: &ResponseContext<'_>) -> Result<bool, DeadboltError> {
+        self.0.on_response(context).await?;
+        Ok(false)
+    }
+}
+
+struct FailingObserver;
+
+#[async_trait]
+impl ResponseObserver for FailingObserver {
+    async fn on_response(&self, _: &ResponseContext<'_>) -> Result<bool, DeadboltError> {
+        Err(DeadboltError::HttpProxy("observer failed".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn response_observer_reports_bytes_and_respects_shadow_and_http_methods()
+-> Result<(), Box<dyn std::error::Error>> {
+    let address: SocketAddr = "127.0.0.1:0".parse()?;
+    let listener = TcpListener::bind(address).await?;
+    let upstream_address = listener.local_addr()?;
+    let (shutdown, signal) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, Router::new().fallback(any(|| async { "abcdef" })))
+            .with_graceful_shutdown(async {
+                let _ = signal.await;
+            })
+            .await
+    });
+    let directory = tempfile::tempdir()?;
+    let audit_path = directory.path().join("audit.jsonl");
+    let audit = Arc::new(JsonlHashChainSink::open(&audit_path).await?);
+    let config = HttpProxyConfig {
+        upstream_url: Url::parse(&format!("http://{upstream_address}"))?,
+        bind_address: address,
+        max_body_bytes: 4096,
+        allowed_private_hosts: vec!["127.0.0.1".to_owned()],
+        upstream_secret_header: SecretHeaderMapping::new("token", "authorization", "Bearer ")?,
+    };
+    let broker = Arc::new(TestSecretBroker {
+        expected_name: "token".to_owned(),
+        token: "secret".to_owned(),
+    });
+    let intents = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let observer = Arc::new(CapturingObserver::default());
+    for (mode, method, mutation) in [
+        (EnforcementMode::Shadow, "GET", false),
+        (EnforcementMode::Shadow, "HEAD", false),
+        (EnforcementMode::Shadow, "OPTIONS", false),
+        (EnforcementMode::Shadow, "POST", true),
+        (EnforcementMode::Enforce, "POST", true),
+    ] {
+        let proxy = HttpReverseProxy::new(
+            config.clone(),
+            Arc::new(CapturingEvaluator {
+                intents: intents.clone(),
+                mode,
+            }),
+            audit.clone(),
+            broker.clone(),
+        )?
+        .with_response_observer(observer.clone());
+        let request = Request::builder()
+            .method(method)
+            .uri("/resource")
+            .header("x-deadbolt-session-id", "untrusted")
+            .body(Body::from("abc"))?;
+        let response = proxy.router().oneshot(request).await?;
+        assert_eq!(
+            response.status(),
+            if mode == EnforcementMode::Shadow {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            }
+        );
+        let captured = intents.lock().await;
+        let intent = captured.last().ok_or("missing intent")?;
+        assert_eq!(
+            intent.verified_session_id.as_deref(),
+            Some("process-scoped")
+        );
+        assert_eq!(intent.is_mutation, Some(mutation));
+        assert_eq!(
+            intent
+                .circuit_observation
+                .as_ref()
+                .map(|value| value.window_mutation_count),
+            Some(u64::from(mutation))
+        );
+    }
+    let proxy = HttpReverseProxy::new(
+        config.clone(),
+        Arc::new(CapturingEvaluator {
+            intents: intents.clone(),
+            mode: EnforcementMode::Shadow,
+        }),
+        audit.clone(),
+        broker.clone(),
+    )?
+    .with_circuit_breaker(Arc::new(deadbolt_core::CircuitBreaker::new(
+        deadbolt_core::CircuitBreakerConfig {
+            max_response_bytes: 5,
+            ..Default::default()
+        },
+        true,
+    )));
+    let response = proxy
+        .router()
+        .oneshot(Request::builder().uri("/resource").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let proxy = HttpReverseProxy::new(
+        config,
+        Arc::new(CapturingEvaluator {
+            intents: intents.clone(),
+            mode: EnforcementMode::Enforce,
+        }),
+        audit.clone(),
+        broker,
+    )?
+    .with_response_observer(Arc::new(FailingObserver));
+    let response = proxy
+        .router()
+        .oneshot(Request::builder().uri("/resource").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let observed = observer.0.lock().await;
+    assert_eq!(observed.len(), 5);
+    assert_eq!(
+        observed[0],
+        ("process-scoped".to_owned(), 3, 6, EnforcementMode::Shadow)
+    );
+    assert_eq!(
+        observed[4],
+        ("process-scoped".to_owned(), 3, 6, EnforcementMode::Enforce)
+    );
+    drop(observed);
+    let entries: Vec<Value> = tokio::fs::read_to_string(&audit_path)
+        .await?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry["rule_id"] == "CIRCUIT_BREAKER_VOLUME"
+                && entry["decision"] == "shadow_deny"
+                && entry["reason"] == "would_block")
+            .count(),
+        5
+    );
+    assert!(
+        entries.iter().any(
+            |entry| entry["rule_id"] == "CIRCUIT_BREAKER_VOLUME" && entry["decision"] == "deny"
+        )
+    );
+    verify_audit_log(&audit_path).await?;
+    shutdown.send(()).map_err(|_| "upstream stopped")?;
+    task.await??;
+    Ok(())
+}
 
 fn http_raw_hash(method: &str, path_and_query: &str, body: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -428,10 +631,12 @@ async fn migrates_signed_session_between_http_nodes() -> Result<(), Box<dyn std:
             })
             .await
     });
-    let policy = Arc::new(RegoEvaluator::new(
-        include_str!("../../../policies/default.rego"),
-        EnforcementMode::Enforce,
-    ));
+    let captured_intents = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let observer = Arc::new(CapturingObserver::default());
+    let policy = Arc::new(CapturingEvaluator {
+        intents: captured_intents.clone(),
+        mode: EnforcementMode::Enforce,
+    });
     let broker = Arc::new(TestSecretBroker {
         expected_name: "token".to_owned(),
         token: "secret".to_owned(),
@@ -460,7 +665,8 @@ async fn migrates_signed_session_between_http_nodes() -> Result<(), Box<dyn std:
         broker,
     )?
     .with_quota(qb)
-    .with_node_signer(signer_b);
+    .with_node_signer(signer_b)
+    .with_response_observer(Arc::new(NonBlockingObserver(observer.clone())));
     let listener_a = TcpListener::bind(address).await?;
     let listener_b = TcpListener::bind(address).await?;
     let addr_a = listener_a.local_addr()?;
@@ -519,6 +725,18 @@ async fn migrates_signed_session_between_http_nodes() -> Result<(), Box<dyn std:
             .to_str()?,
     )?;
     assert_eq!(token_b.session_id, source.session_id);
+    assert_eq!(observer.0.lock().await[0].0, source.session_id.to_string());
+    {
+        let intents = captured_intents.lock().await;
+        assert_eq!(intents.len(), 2);
+        for intent in intents.iter() {
+            assert_eq!(
+                intent.verified_session_id.as_deref(),
+                Some(source.session_id.to_string().as_str())
+            );
+            assert_eq!(intent.is_mutation, Some(false));
+        }
+    }
     assert_eq!(token_b.source_node_id, "node-b");
     assert!(token_b.last_session_seq > source.last_session_seq);
     let replay = client

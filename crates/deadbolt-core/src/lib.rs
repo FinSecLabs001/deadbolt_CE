@@ -27,7 +27,9 @@ pub use file_paths::FilePathGuard;
 pub use intent::CanonicalIntent;
 pub use lineage::{HandoffVerifier, LineageSession, NodeSigner, SessionHandoffToken};
 pub use policy::{EnforcementMode, PolicyDecision, PolicyEvaluator, RegoEvaluator};
-pub use proxy::{HttpMutationContext, NoopRequestMutator, RequestMutator};
+pub use proxy::{
+    HttpMutationContext, NoopRequestMutator, RequestMutator, ResponseContext, ResponseObserver,
+};
 pub use quota::{QuotaManager, QuotaMode, QuotaSession};
 pub use response_scanner::{ResponsePolicyAction, ResponseScanResult, ResponseScanner};
 pub use risk_signals::{RiskSignalEnvelope, RiskSignalVerifier, VerifiedRiskSignals};

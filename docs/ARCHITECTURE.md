@@ -133,9 +133,40 @@ and upstream responses are checked before payloads are forwarded.
 
 Velocity trips use `CIRCUIT_BREAKER_VELOCITY`; payload trips use
 `CIRCUIT_BREAKER_VOLUME`. Fail-closed trips return denial and remain locked
-through cooldown. Shadow mode logs `Would Have Blocked` and continues
+through cooldown. Shadow mode records `shadow_deny` with reason `would_block` and continues
 execution. Telemetry persists session identity, window counts, cumulative
 bytes, cooldown status, and rule ID in the hash-chained JSONL audit log.
+
+Policy evaluators receive `CanonicalIntent.verified_session_id`, `is_mutation`,
+and `circuit_observation`; Rego receives these under the same input keys. The
+observation is the request-time snapshot, including the current request and
+previously completed response bytes. Optional fields are omitted when absent,
+so existing serialized intents and their hashes remain unchanged. Rust users
+constructing `CanonicalIntent` with struct literals must initialize the new
+fields.
+
+Session IDs come from successfully established signed lineage sessions; when
+lineage is disabled they use the existing `process-scoped` breaker key. That
+fallback is not a globally unique or authenticated identity, and unsigned
+HTTP session headers are never trusted. HTTP GET, HEAD, and OPTIONS are
+read-only; all other methods count as mutations. MCP resource reads are
+read-only, and tool calls are mutations unless explicitly marked read-only by
+an accepted `tools/list` annotation or `with_read_only_tools`. An MCP server's
+`readOnlyHint` is an untrusted assertion, not a security guarantee; deployments
+should trust the server or enforce independently verified policy.
+
+Both proxy builders accept an optional `ResponseObserver` through
+`with_response_observer`. Its async `on_response` runs after scanning and
+before forwarding, once per matched upstream response, with the session key,
+original inbound request and upstream response byte counts, and policy
+enforcement mode. HTTP counts body bytes; MCP counts JSON-RPC frame bytes
+excluding line endings, including error responses. Locally generated denials,
+notifications without responses, and failed/incomplete upstream responses do
+not invoke the hook. A return value of `true` requests a
+`CIRCUIT_BREAKER_VOLUME` denial in enforce mode or a `shadow_deny` /
+`would_block` audit record in shadow mode. Observer and audit errors fail
+closed. The hook must synchronize its own shared state and must not treat the
+fallback key as a verified principal.
 
 ## MCP tools/list metadata hygiene
 

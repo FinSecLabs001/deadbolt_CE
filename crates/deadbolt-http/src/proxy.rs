@@ -14,10 +14,11 @@ use axum::{
 };
 use chrono::Utc;
 use deadbolt_core::{
-    AuditEntry, AuditSink, CanonicalIntent, CircuitBreaker, DeadboltError, HttpMutationContext,
-    LineageSession, NodeSigner, NoopRequestMutator, PolicyDecision, PolicyEvaluator, QuotaManager,
-    RequestMutator, ResponseScanner, RiskSignalEnvelope, RiskSignalVerifier, SecretBroker,
-    SessionHandoffToken, sanitize_policy_reason,
+    AuditEntry, AuditSink, CanonicalIntent, CircuitBreaker, DeadboltError, EnforcementMode,
+    HttpMutationContext, LineageSession, NodeSigner, NoopRequestMutator, PolicyDecision,
+    PolicyEvaluator, QuotaManager, RequestMutator, ResponseContext, ResponseObserver,
+    ResponseScanner, RiskSignalEnvelope, RiskSignalVerifier, SecretBroker, SessionHandoffToken,
+    sanitize_policy_reason,
 };
 use hyper::body::Bytes;
 use hyper::header::{
@@ -128,6 +129,7 @@ pub struct HttpReverseProxy {
     risk_signals_required: bool,
     response_scanner: ResponseScanner,
     circuit_breaker: Arc<CircuitBreaker>,
+    response_observer: Option<Arc<dyn ResponseObserver>>,
 }
 
 #[derive(Clone)]
@@ -144,6 +146,7 @@ struct ProxyState {
     risk_signals_required: bool,
     response_scanner: ResponseScanner,
     circuit_breaker: Arc<CircuitBreaker>,
+    response_observer: Option<Arc<dyn ResponseObserver>>,
 }
 
 impl HttpReverseProxy {
@@ -170,6 +173,7 @@ impl HttpReverseProxy {
                 deadbolt_core::CircuitBreakerConfig::default(),
                 false,
             )),
+            response_observer: None,
         })
     }
 
@@ -213,6 +217,11 @@ impl HttpReverseProxy {
         self
     }
 
+    pub fn with_response_observer(mut self, observer: Arc<dyn ResponseObserver>) -> Self {
+        self.response_observer = Some(observer);
+        self
+    }
+
     pub fn router(&self) -> Router {
         let state = Arc::new(ProxyState {
             config: self.config.clone(),
@@ -227,6 +236,7 @@ impl HttpReverseProxy {
             risk_signals_required: self.risk_signals_required,
             response_scanner: self.response_scanner.clone(),
             circuit_breaker: Arc::clone(&self.circuit_breaker),
+            response_observer: self.response_observer.clone(),
         });
         Router::new().fallback(any(proxy_handler)).with_state(state)
     }
@@ -394,15 +404,14 @@ async fn proxy_request(
     let explicit_session = session
         .as_ref()
         .map(|session| session.session_id.to_string());
+    let is_mutation = !matches!(parts.method, Method::GET | Method::HEAD | Method::OPTIONS);
     let circuit = state.circuit_breaker.inspect_request(
         explicit_session.as_deref(),
         body.len() as u64,
-        parts.method != Method::GET && parts.method != Method::HEAD,
+        is_mutation,
     );
-    if circuit.rule.rule_id().is_some()
-        && !state.circuit_breaker.shadow_mode()
-        && circuit.cooldown_active
-    {
+    if circuit.rule.rule_id().is_some() {
+        let shadow = state.circuit_breaker.shadow_mode();
         let entry = AuditEntry {
             timestamp: Utc::now(),
             request_id,
@@ -411,10 +420,17 @@ async fn proxy_request(
             tool_name: None,
             action: "http_request.circuit_breaker".to_owned(),
             resource: parts.uri.path().to_owned(),
-            decision: "deny".to_owned(),
+            decision: if shadow { "shadow_deny" } else { "deny" }.to_owned(),
             rule_id: circuit.rule.rule_id().map(str::to_owned),
             schema_version: Some("0.1.0".to_owned()),
-            reason: Some("circuit breaker tripped".to_owned()),
+            reason: Some(
+                if shadow {
+                    "would_block"
+                } else {
+                    "circuit breaker tripped"
+                }
+                .to_owned(),
+            ),
             raw_context_hash: None,
             risk_signal_status: None,
             risk_signal_key_id: None,
@@ -453,12 +469,12 @@ async fn proxy_request(
                 json!({"error":"audit_recording_failed"}),
             )
         })?;
-        return Err(policy_denied(
-            request_id,
-            circuit.rule.rule_id().unwrap_or("CIRCUIT_BREAKER_VOLUME"),
-        ));
-    }
-    if circuit.rule.rule_id().is_some() && state.circuit_breaker.shadow_mode() {
+        if !shadow {
+            return Err(policy_denied(
+                request_id,
+                circuit.rule.rule_id().unwrap_or("CIRCUIT_BREAKER_VOLUME"),
+            ));
+        }
         tracing::warn!("Would Have Blocked HTTP request circuit breaker");
     }
 
@@ -488,6 +504,9 @@ async fn proxy_request(
         child_resolution_status: None,
         child_executable: None,
         child_arg_count: None,
+        verified_session_id: Some(circuit.session_id.clone()),
+        is_mutation: Some(is_mutation),
+        circuit_observation: Some(circuit),
     };
     let mut intent = intent;
     let risk_envelope = match parts.headers.get("x-deadbolt-risk-signals") {
@@ -806,6 +825,7 @@ async fn proxy_request(
         outbound_headers.insert("x-deadbolt-agent-id", agent_id);
     }
 
+    let request_bytes = body.len() as u64;
     let upstream_response = match client
         .request(method.clone(), target_url)
         .headers(outbound_headers)
@@ -861,13 +881,61 @@ async fn proxy_request(
     let explicit_session = session
         .as_ref()
         .map(|session| session.session_id.to_string());
+    let scan = state.response_scanner.inspect(&response_bytes);
     let circuit = state
         .circuit_breaker
         .inspect_response(explicit_session.as_deref(), response_bytes.len() as u64);
-    if circuit.rule.rule_id().is_some()
-        && !state.circuit_breaker.shadow_mode()
-        && circuit.cooldown_active
-    {
+    if let Some(observer) = &state.response_observer {
+        let mode = if state.policy_evaluator.shadow_mode() {
+            EnforcementMode::Shadow
+        } else {
+            EnforcementMode::Enforce
+        };
+        let context = ResponseContext {
+            verified_session_id: canonical_intent
+                .verified_session_id
+                .as_deref()
+                .unwrap_or("process-scoped"),
+            request_bytes,
+            response_bytes: response_bytes.len() as u64,
+            enforcement_mode: mode,
+        };
+        let tripped = observer.on_response(&context).await.map_err(|error| {
+            tracing::error!(%error, %request_id, "HTTP response observer failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "response_observer_failed"}),
+            )
+        })?;
+        if tripped {
+            let shadow = mode == EnforcementMode::Shadow;
+            record_audit_entry(
+                state,
+                &canonical_intent,
+                if shadow { "shadow_deny" } else { "deny" },
+                Some("CIRCUIT_BREAKER_VOLUME"),
+                Some(
+                    if shadow {
+                        "would_block"
+                    } else {
+                        "response volume exceeded"
+                    }
+                    .to_owned(),
+                ),
+                AuditRequestContext {
+                    method: &method,
+                    uri: &uri,
+                },
+                session,
+            )
+            .await?;
+            if !shadow {
+                return Err(policy_denied(request_id, "CIRCUIT_BREAKER_VOLUME"));
+            }
+        }
+    }
+    if circuit.rule.rule_id().is_some() {
+        let shadow = state.circuit_breaker.shadow_mode();
         let entry = AuditEntry {
             timestamp: Utc::now(),
             request_id,
@@ -876,10 +944,17 @@ async fn proxy_request(
             tool_name: None,
             action: "http_response.circuit_breaker".to_owned(),
             resource: uri.path().to_owned(),
-            decision: "deny".to_owned(),
+            decision: if shadow { "shadow_deny" } else { "deny" }.to_owned(),
             rule_id: circuit.rule.rule_id().map(str::to_owned),
             schema_version: Some("0.1.0".to_owned()),
-            reason: Some("circuit breaker tripped".to_owned()),
+            reason: Some(
+                if shadow {
+                    "would_block"
+                } else {
+                    "circuit breaker tripped"
+                }
+                .to_owned(),
+            ),
             raw_context_hash: None,
             risk_signal_status: None,
             risk_signal_key_id: None,
@@ -918,15 +993,14 @@ async fn proxy_request(
                 json!({"error":"audit_recording_failed"}),
             )
         })?;
-        return Err(policy_denied(
-            request_id,
-            circuit.rule.rule_id().unwrap_or("CIRCUIT_BREAKER_VOLUME"),
-        ));
-    }
-    if circuit.rule.rule_id().is_some() && state.circuit_breaker.shadow_mode() {
+        if !shadow {
+            return Err(policy_denied(
+                request_id,
+                circuit.rule.rule_id().unwrap_or("CIRCUIT_BREAKER_VOLUME"),
+            ));
+        }
         tracing::warn!("Would Have Blocked HTTP response circuit breaker");
     }
-    let scan = state.response_scanner.inspect(&response_bytes);
     if scan.response_redactions_count > 0 || scan.injection_markers_stripped > 0 {
         if state.response_scanner.action() == deadbolt_core::ResponsePolicyAction::Shadow {
             tracing::warn!("Would Have Redacted/Blocked inbound HTTP upstream response");

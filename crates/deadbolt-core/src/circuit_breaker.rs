@@ -47,7 +47,7 @@ const fn default_cooldown_seconds() -> u64 {
     30
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum CircuitRule {
     None,
     Velocity,
@@ -64,7 +64,7 @@ impl CircuitRule {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CircuitObservation {
     pub session_id: String,
     pub window_call_count: u64,
@@ -124,7 +124,7 @@ impl CircuitBreaker {
         request_bytes: u64,
         mutation: bool,
     ) -> CircuitObservation {
-        self.inspect(explicit_session, request_bytes, 0, mutation)
+        self.inspect(explicit_session, request_bytes, 0, mutation, true)
     }
 
     pub fn inspect_response(
@@ -132,7 +132,7 @@ impl CircuitBreaker {
         explicit_session: Option<&str>,
         response_bytes: u64,
     ) -> CircuitObservation {
-        self.inspect(explicit_session, 0, response_bytes, false)
+        self.inspect(explicit_session, 0, response_bytes, false, false)
     }
 
     fn inspect(
@@ -141,6 +141,7 @@ impl CircuitBreaker {
         request_bytes: u64,
         response_bytes: u64,
         mutation: bool,
+        is_request: bool,
     ) -> CircuitObservation {
         let session_id = explicit_session
             .filter(|value| !value.is_empty())
@@ -156,6 +157,10 @@ impl CircuitBreaker {
         let cutoff = now.saturating_sub(window_ms);
         state.calls.retain(|timestamp| *timestamp >= cutoff);
         state.mutations.retain(|timestamp| *timestamp >= cutoff);
+        state.cumulative_bytes = state
+            .cumulative_bytes
+            .saturating_add(request_bytes)
+            .saturating_add(response_bytes);
 
         if let Some(cooldown_until) = state.cooldown_until {
             if now < cooldown_until {
@@ -171,14 +176,12 @@ impl CircuitBreaker {
             state.cooldown_until = None;
         }
 
-        state.calls.push(now);
-        if mutation {
+        if is_request {
+            state.calls.push(now);
+        }
+        if is_request && mutation {
             state.mutations.push(now);
         }
-        state.cumulative_bytes = state
-            .cumulative_bytes
-            .saturating_add(request_bytes)
-            .saturating_add(response_bytes);
 
         let mut rule = CircuitRule::None;
         if (self.config.max_request_bytes > 0 && request_bytes > self.config.max_request_bytes)
@@ -319,5 +322,15 @@ mod tests {
             breaker.inspect_request(None, 1, false).rule,
             CircuitRule::Velocity
         );
+    }
+
+    #[test]
+    fn response_bytes_do_not_increment_request_counters() {
+        let breaker = CircuitBreaker::new(CircuitBreakerConfig::default(), false);
+        breaker.inspect_request(Some("s"), 10, true);
+        let response = breaker.inspect_response(Some("s"), 20);
+        assert_eq!(response.window_call_count, 1);
+        assert_eq!(response.window_mutation_count, 1);
+        assert_eq!(response.cumulative_session_bytes, 30);
     }
 }

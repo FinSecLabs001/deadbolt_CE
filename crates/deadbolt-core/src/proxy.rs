@@ -2,7 +2,24 @@ use async_trait::async_trait;
 use http::{HeaderMap, Method};
 use serde_json::Value;
 
-use crate::DeadboltError;
+use crate::{DeadboltError, EnforcementMode};
+
+/// Request-correlated payload sizes observed after scanning an upstream response.
+pub struct ResponseContext<'a> {
+    /// A verified lineage ID, or `process-scoped` when lineage is disabled.
+    pub verified_session_id: &'a str,
+    /// Original inbound request body (HTTP) or JSON-RPC frame (MCP), in bytes.
+    pub request_bytes: u64,
+    /// Original upstream body (HTTP) or JSON-RPC frame (MCP), in bytes.
+    pub response_bytes: u64,
+    pub enforcement_mode: EnforcementMode,
+}
+
+/// An observer may request a circuit-breaker volume denial before forwarding.
+#[async_trait]
+pub trait ResponseObserver: Send + Sync {
+    async fn on_response(&self, context: &ResponseContext<'_>) -> Result<bool, DeadboltError>;
+}
 
 /// Read-only HTTP request context supplied to context-aware mutators.
 ///

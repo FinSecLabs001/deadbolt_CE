@@ -40,6 +40,12 @@ pub struct CanonicalIntent {
     pub child_executable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_arg_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_mutation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_observation: Option<crate::CircuitObservation>,
 }
 
 impl CanonicalIntent {
@@ -170,6 +176,7 @@ mod tests {
     use chrono::Utc;
     use jsonschema::validator_for;
     use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
     use uuid::Uuid;
 
     use super::CanonicalIntent;
@@ -197,7 +204,25 @@ mod tests {
             child_resolution_status: None,
             child_executable: None,
             child_arg_count: None,
+            verified_session_id: None,
+            is_mutation: None,
+            circuit_observation: None,
         }
+    }
+
+    #[test]
+    fn legacy_json_and_hash_are_unchanged() -> Result<(), Box<dyn std::error::Error>> {
+        let legacy = r#"{"request_id":"00000000-0000-0000-0000-000000000000","timestamp":"2020-01-02T03:04:05Z","actor":"test-actor","protocol":"test","action":"read","resource":"data","parameters":null,"raw_context_hash":""}"#;
+        let parsed: CanonicalIntent = serde_json::from_str(legacy)?;
+        assert_eq!(parsed.verified_session_id, None);
+        assert_eq!(parsed.is_mutation, None);
+        let serialized = serde_json::to_string(&parsed)?;
+        assert_eq!(serialized, legacy);
+        assert_eq!(
+            Sha256::digest(serialized.as_bytes()),
+            Sha256::digest(legacy.as_bytes())
+        );
+        Ok(())
     }
 
     #[test]

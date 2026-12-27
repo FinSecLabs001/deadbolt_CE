@@ -142,6 +142,9 @@ impl PolicyEvaluator for RegoEvaluator {
             "raw_context_hash": intent.raw_context_hash,
             "risk_signals": intent.risk_signals,
             "circuit_breaker": self.circuit_breaker,
+            "verified_session_id": intent.verified_session_id,
+            "is_mutation": intent.is_mutation,
+            "circuit_observation": intent.circuit_observation,
         })));
 
         let decision = match engine.eval_query("data.deadbolt.authz.allow".to_owned(), false) {
@@ -242,6 +245,9 @@ mod tests {
             child_resolution_status: None,
             child_executable: None,
             child_arg_count: None,
+            verified_session_id: None,
+            is_mutation: None,
+            circuit_observation: None,
         }
     }
 
@@ -252,6 +258,30 @@ mod tests {
             Ok(PolicyDecision::ShadowDeny { rule_id, .. }) => rule_id,
             Err(_) => "<evaluation returned Err>",
         }
+    }
+
+    #[tokio::test]
+    async fn rego_receives_session_mutation_and_live_counters() {
+        let breaker = crate::CircuitBreaker::new(crate::CircuitBreakerConfig::default(), false);
+        let mut request = intent("read", "data");
+        request.verified_session_id = Some("session".to_owned());
+        request.is_mutation = Some(false);
+        request.circuit_observation = Some(breaker.inspect_request(Some("session"), 12, false));
+        let evaluator = RegoEvaluator::new(
+            r#"package deadbolt.authz
+                default allow := false
+                allow if {
+                    input.verified_session_id == "session"
+                    input.is_mutation == false
+                    input.circuit_observation.window_call_count == 1
+                    input.circuit_observation.cumulative_session_bytes == 12
+                }"#,
+            EnforcementMode::Enforce,
+        );
+        assert!(matches!(
+            evaluator.evaluate(&request).await,
+            Ok(PolicyDecision::Allow { .. })
+        ));
     }
 
     #[tokio::test]

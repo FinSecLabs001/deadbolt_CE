@@ -9,8 +9,9 @@ use std::{
 
 use async_trait::async_trait;
 use deadbolt_core::{
-    AuditSink, DeadboltError, EnforcementMode, EnvSecretBroker, JsonlHashChainSink, NodeSigner,
-    PolicyEvaluator, QuotaManager, QuotaMode, RegoEvaluator, RequestMutator, RiskSignalEnvelope,
+    AuditSink, CanonicalIntent, DeadboltError, EnforcementMode, EnvSecretBroker,
+    JsonlHashChainSink, NodeSigner, PolicyDecision, PolicyEvaluator, QuotaManager, QuotaMode,
+    RegoEvaluator, RequestMutator, ResponseContext, ResponseObserver, RiskSignalEnvelope,
     RiskSignalVerifier, SecretBroker, verify_audit_log, verify_audit_logs,
 };
 use deadbolt_mcp::{ToolSchemaPinEvent, ToolSchemaPinOutcome, ToolSchemaPinStatus};
@@ -24,8 +25,338 @@ use tokio::{
 };
 use uuid::Uuid;
 
+struct CapturingEvaluator {
+    intents: Arc<tokio::sync::Mutex<Vec<CanonicalIntent>>>,
+    mode: EnforcementMode,
+}
+
+#[async_trait]
+impl PolicyEvaluator for CapturingEvaluator {
+    async fn evaluate(&self, intent: &CanonicalIntent) -> Result<PolicyDecision, DeadboltError> {
+        self.intents.lock().await.push(intent.clone());
+        Ok(PolicyDecision::Allow {
+            rule_id: "test".to_owned(),
+        })
+    }
+
+    fn shadow_mode(&self) -> bool {
+        self.mode == EnforcementMode::Shadow
+    }
+}
+
+#[derive(Default)]
+struct CapturingObserver(tokio::sync::Mutex<Vec<(String, u64, u64, EnforcementMode)>>);
+
+#[async_trait]
+impl ResponseObserver for CapturingObserver {
+    async fn on_response(&self, context: &ResponseContext<'_>) -> Result<bool, DeadboltError> {
+        self.0.lock().await.push((
+            context.verified_session_id.to_owned(),
+            context.request_bytes,
+            context.response_bytes,
+            context.enforcement_mode,
+        ));
+        Ok(true)
+    }
+}
+
+struct NonBlockingObserver(Arc<CapturingObserver>);
+
+#[async_trait]
+impl ResponseObserver for NonBlockingObserver {
+    async fn on_response(&self, context: &ResponseContext<'_>) -> Result<bool, DeadboltError> {
+        self.0.on_response(context).await?;
+        Ok(false)
+    }
+}
+
+struct FailingObserver;
+
+#[async_trait]
+impl ResponseObserver for FailingObserver {
+    async fn on_response(&self, _: &ResponseContext<'_>) -> Result<bool, DeadboltError> {
+        Err(DeadboltError::McpProxy("observer failed".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn response_observer_reports_bytes_and_respects_shadow()
+-> Result<(), Box<dyn std::error::Error>> {
+    for mode in [EnforcementMode::Shadow, EnforcementMode::Enforce] {
+        let directory = tempfile::tempdir()?;
+        let audit_path = directory.path().join("audit.jsonl");
+        let observer = Arc::new(CapturingObserver::default());
+        let intents = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"data/file"}}});
+        let proxy = deadbolt_mcp::McpStdioProxy::new(
+            responding_child(&directory.path().join("child.log")).await?,
+            std::iter::empty::<String>(),
+            Arc::new(TestSecretBroker),
+            Arc::new(CapturingEvaluator {
+                intents: intents.clone(),
+                mode,
+            }),
+            Arc::new(JsonlHashChainSink::open(&audit_path).await?),
+        )
+        .with_read_only_tools(vec!["read_file".to_owned()])
+        .with_response_observer(observer.clone());
+        let response = exchange_mcp(proxy, request.clone()).await?;
+        if mode == EnforcementMode::Shadow {
+            assert!(response.get("result").is_some());
+        } else {
+            assert_eq!(
+                response["error"]["data"]["rule_id"],
+                "CIRCUIT_BREAKER_VOLUME"
+            );
+        }
+        let captured = intents.lock().await;
+        assert_eq!(
+            captured[0].verified_session_id.as_deref(),
+            Some("process-scoped")
+        );
+        assert_eq!(captured[0].is_mutation, Some(false));
+        assert_eq!(
+            captured[0]
+                .circuit_observation
+                .as_ref()
+                .map(|value| value.window_mutation_count),
+            Some(0)
+        );
+        let observed = observer.0.lock().await;
+        assert_eq!(
+            observed.as_slice(),
+            &[(
+                "process-scoped".to_owned(),
+                serde_json::to_vec(&request)?.len() as u64,
+                br#"{"jsonrpc":"2.0","id":1,"result":{}}"#.len() as u64,
+                mode,
+            )]
+        );
+        let entries: Vec<Value> = tokio::fs::read_to_string(&audit_path)
+            .await?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["rule_id"] == "CIRCUIT_BREAKER_VOLUME"
+                    && entry["decision"]
+                        == if mode == EnforcementMode::Shadow {
+                            "shadow_deny"
+                        } else {
+                            "deny"
+                        }
+                    && (mode != EnforcementMode::Shadow || entry["reason"] == "would_block"))
+        );
+        verify_audit_log(&audit_path).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn advertised_read_only_hint_classifies_tool_calls() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory = tempfile::tempdir()?;
+    let catalog = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"write_file","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":false}}]}}"#;
+    let read = r#"{"jsonrpc":"2.0","id":2,"result":{}}"#;
+    let write = r#"{"jsonrpc":"2.0","id":3,"result":{}}"#;
+    #[cfg(windows)]
+    let command = {
+        let system_root = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
+        let script = directory.path().join("catalog.cmd");
+        tokio::fs::write(&script, format!("@echo off\r\nset /p line=\r\necho {catalog}\r\nset /p line=\r\necho {read}\r\nset /p line=\r\necho {write}\r\n")).await?;
+        let mut command = Command::new(Path::new(&system_root).join("System32").join("cmd.exe"));
+        command.args(["/d", "/q", "/c"]).arg(script);
+        command
+    };
+    #[cfg(unix)]
+    let command = {
+        let mut command = Command::new("sh");
+        command.args(["-c", r#"for response in "$@"; do IFS= read -r line || exit 1; printf '%s\n' "$response"; done"#, "child", catalog, read, write]);
+        command
+    };
+    let intents = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let proxy = deadbolt_mcp::McpStdioProxy::new(
+        command,
+        std::iter::empty::<String>(),
+        Arc::new(TestSecretBroker),
+        Arc::new(CapturingEvaluator {
+            intents: intents.clone(),
+            mode: EnforcementMode::Enforce,
+        }),
+        Arc::new(JsonlHashChainSink::open(directory.path().join("audit.jsonl")).await?),
+    );
+    let (input, mut writer) = tokio::io::duplex(8192);
+    let (output, proxy_output) = tokio::io::duplex(8192);
+    let mut reader = BufReader::new(output);
+    let task = tokio::spawn(proxy.run_with_io(input, proxy_output));
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"data/file"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"data/file"}}}),
+    ] {
+        writer.write_all(format!("{request}\n").as_bytes()).await?;
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            reader.read_line(&mut line),
+        )
+        .await??;
+        let response: Value = serde_json::from_str(&line)?;
+        assert!(response.get("result").is_some(), "{response}");
+    }
+    drop(writer);
+    task.await??;
+    let captured = intents.lock().await;
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0].is_mutation, Some(false));
+    assert_eq!(captured[1].is_mutation, Some(true));
+    assert_eq!(
+        captured[1]
+            .circuit_observation
+            .as_ref()
+            .map(|value| value.window_mutation_count),
+        Some(1)
+    );
+    Ok(())
+}
+#[tokio::test]
+async fn response_observer_correlates_out_of_order_responses()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let first_response = r#"{"jsonrpc":"2.0","id":1,"result":{"v":"longer"}}"#;
+    let second_response = r#"{"jsonrpc":"2.0","id":2,"result":{}}"#;
+    #[cfg(windows)]
+    let command = {
+        let system_root = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
+        let script = directory.path().join("out-of-order.cmd");
+        tokio::fs::write(&script, format!("@echo off\r\nset /p line=\r\nset /p line=\r\necho {second_response}\r\necho {first_response}\r\n")).await?;
+        let mut command = Command::new(Path::new(&system_root).join("System32").join("cmd.exe"));
+        command.args(["/d", "/q", "/c"]).arg(script);
+        command
+    };
+    #[cfg(unix)]
+    let command = {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            r#"IFS= read -r line; IFS= read -r line; printf '%s\n' "$2" "$1""#,
+            "child",
+            first_response,
+            second_response,
+        ]);
+        command
+    };
+    let observer = Arc::new(CapturingObserver::default());
+    let proxy = deadbolt_mcp::McpStdioProxy::new(
+        command,
+        std::iter::empty::<String>(),
+        Arc::new(TestSecretBroker),
+        Arc::new(CapturingEvaluator {
+            intents: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            mode: EnforcementMode::Enforce,
+        }),
+        Arc::new(JsonlHashChainSink::open(directory.path().join("audit.jsonl")).await?),
+    )
+    .with_response_observer(Arc::new(NonBlockingObserver(observer.clone())));
+    let first = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"data/longer-name"}}}).to_string();
+    let second = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"x"}}}).to_string();
+    let (input, mut writer) = tokio::io::duplex(8192);
+    let (mut output, proxy_output) = tokio::io::duplex(8192);
+    let task = tokio::spawn(proxy.run_with_io(input, proxy_output));
+    writer
+        .write_all(format!("{first}\n{second}\n").as_bytes())
+        .await?;
+    drop(writer);
+    let mut received = String::new();
+    output.read_to_string(&mut received).await?;
+    task.await??;
+    let frames: Vec<Value> = received
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(frames[0]["id"], 2);
+    assert_eq!(frames[1]["id"], 1);
+    assert_eq!(
+        observer.0.lock().await.as_slice(),
+        &[
+            (
+                "process-scoped".to_owned(),
+                second.len() as u64,
+                second_response.len() as u64,
+                EnforcementMode::Enforce
+            ),
+            (
+                "process-scoped".to_owned(),
+                first.len() as u64,
+                first_response.len() as u64,
+                EnforcementMode::Enforce
+            ),
+        ]
+    );
+    Ok(())
+}
+
 fn raw_hash(raw: &[u8]) -> String {
     hex::encode(Sha256::digest(raw))
+}
+
+#[tokio::test]
+async fn native_shadow_breaker_audits_and_observer_failure_stops_relay()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let audit_path = directory.path().join("audit.jsonl");
+    let intents = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"data/file"}}});
+    let proxy = deadbolt_mcp::McpStdioProxy::new(
+        responding_child(&directory.path().join("child.log")).await?,
+        std::iter::empty::<String>(),
+        Arc::new(TestSecretBroker),
+        Arc::new(CapturingEvaluator {
+            intents: intents.clone(),
+            mode: EnforcementMode::Shadow,
+        }),
+        Arc::new(JsonlHashChainSink::open(&audit_path).await?),
+    )
+    .with_circuit_breaker(Arc::new(deadbolt_core::CircuitBreaker::new(
+        deadbolt_core::CircuitBreakerConfig {
+            max_response_bytes: 5,
+            ..Default::default()
+        },
+        true,
+    )));
+    assert!(
+        exchange_mcp(proxy, request.clone())
+            .await?
+            .get("result")
+            .is_some()
+    );
+    let entries: Vec<Value> = tokio::fs::read_to_string(&audit_path)
+        .await?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert!(entries.iter().any(
+        |entry| entry["action"] == "tools/call.response.circuit_breaker"
+            && entry["rule_id"] == "CIRCUIT_BREAKER_VOLUME"
+            && entry["decision"] == "shadow_deny"
+            && entry["reason"] == "would_block"
+    ));
+    verify_audit_log(&audit_path).await?;
+    let proxy = deadbolt_mcp::McpStdioProxy::new(
+        responding_child(&directory.path().join("child2.log")).await?,
+        std::iter::empty::<String>(),
+        Arc::new(TestSecretBroker),
+        Arc::new(CapturingEvaluator {
+            intents,
+            mode: EnforcementMode::Enforce,
+        }),
+        Arc::new(JsonlHashChainSink::open(directory.path().join("audit2.jsonl")).await?),
+    )
+    .with_response_observer(Arc::new(FailingObserver));
+    assert!(exchange_mcp(proxy, request).await.is_err());
+    Ok(())
 }
 
 async fn record_pin_event(
@@ -1318,10 +1649,12 @@ async fn migrates_mcp_token_and_adds_response_metadata() -> Result<(), Box<dyn s
         qb.state_path(),
         b.join("nonces.json"),
     )?);
-    let policy = Arc::new(RegoEvaluator::new(
-        include_str!("../../../policies/default.rego"),
-        EnforcementMode::Enforce,
-    ));
+    let intents = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let observer = Arc::new(CapturingObserver::default());
+    let policy = Arc::new(CapturingEvaluator {
+        intents: intents.clone(),
+        mode: EnforcementMode::Enforce,
+    });
     let log_a = a.join("audit.jsonl");
     let log_b = b.join("audit.jsonl");
     let child_a = a.join("child.log");
@@ -1350,11 +1683,20 @@ async fn migrates_mcp_token_and_adds_response_metadata() -> Result<(), Box<dyn s
         policy.clone(),
         Arc::new(JsonlHashChainSink::open(&log_b).await?),
     )
-    .with_node_signer(signer_b.clone());
+    .with_node_signer(signer_b.clone())
+    .with_response_observer(Arc::new(NonBlockingObserver(observer.clone())));
     let response_b = exchange_mcp(proxy_b, json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"data/safe"},"_meta":{"deadbolt_session_token":token.clone()}}})).await?;
     assert_eq!(
         response_b.pointer("/result/_meta/deadbolt_session_token/session_id"),
         token.get("session_id")
+    );
+    assert_eq!(
+        intents.lock().await[0].verified_session_id.as_deref(),
+        token["session_id"].as_str()
+    );
+    assert_eq!(
+        Some(observer.0.lock().await[0].0.as_str()),
+        token["session_id"].as_str()
     );
     let forwarded = tokio::fs::read_to_string(child_b).await?;
     assert!(!forwarded.contains("deadbolt_session_token"));
