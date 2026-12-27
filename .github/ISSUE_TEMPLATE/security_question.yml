@@ -1,0 +1,15 @@
+name: Security or Documentation Question
+description: Ask a security or documentation question
+title: "[Security/Docs]: "
+labels: ["security", "documentation"]
+body:
+  - type: textarea
+    attributes:
+      label: Question
+      description: Ask about threat model, supported security behavior, or documentation.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Environment
+      description: Deadbolt version and relevant deployment context. Do not include credentials.

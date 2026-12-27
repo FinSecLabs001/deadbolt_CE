@@ -48,3 +48,41 @@ commercial-only integrations. Report issues affecting those products through
 their own published security channel.
 
 Copyright © 2026 FinSec Labs Ltd. Licensed under the Apache License, Version 2.0.
+
+## Public project and support
+
+FinSec Labs Ltd. public website: https://dboltsec.tech  
+Hosted application: https://app.dboltsec.tech
+
+For reproducible bugs or security/documentation questions, use the GitHub
+Issues templates. Suspected vulnerabilities must be reported privately to
+[security@dboltsec.tech](mailto:security@dboltsec.tech); do not disclose an
+uncoordinated vulnerability publicly.
+
+## Audit verification
+
+Verify one or more hash-chained JSONL audit files:
+
+```sh
+deadbolt verify-audit --file var/deadbolt-audit.jsonl
+deadbolt verify-audit var/deadbolt-audit.jsonl
+```
+
+Mid-file tampering, truncation, or hash-chain rewrites break the SHA-256 chain
+verification. Rewriting the entire file and recomputing every hash is not
+detected by local verification alone. Anchor the final hash externally or use
+optional Ed25519 node signing and separately protected keys for external
+attestation.
+
+## Security scope and non-goals
+
+Deadbolt provides policy enforcement and auditing for MCP stdio and HTTP
+traffic from a single native binary with no external runtime service dependency;
+it is not an operating-system sandbox. Pre-existing root compromise,
+kernel compromise, control of policy/key/audit storage, or bypass of the host
+runtime are out of scope. External pull requests and contributions are closed;
+use private security reporting or the security/documentation issue templates.
+
+Starter packs are local configuration scaffolds, not certifications or fleet
+policy distribution. Generate and review `default`,
+`owasp-mcp-starter`, or `read-only-local` before use.

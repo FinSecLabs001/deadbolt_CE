@@ -80,6 +80,24 @@ pub struct AuditEntry {
     pub prev_session_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_redactions_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted_categories: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injection_markers_stripped: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sanitized_tools_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantined_tools: Option<Vec<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_call_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_mutation_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cumulative_session_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_active: Option<bool>,
 }
 
 fn deserialize_telemetry<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
@@ -192,6 +210,24 @@ struct AuditLogLine {
     prev_session_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    response_redactions_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    redacted_categories: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    injection_markers_stripped: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sanitized_tools_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quarantined_tools: Option<Vec<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_call_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_mutation_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cumulative_session_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cooldown_active: Option<bool>,
     prev_hash: String,
     entry_hash: String,
 }
@@ -254,6 +290,24 @@ struct HashMaterial<'a> {
     prev_session_hash: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_redactions_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redacted_categories: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    injection_markers_stripped: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sanitized_tools_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quarantined_tools: Option<&'a [serde_json::Value]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_call_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window_mutation_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cumulative_session_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cooldown_active: Option<bool>,
     prev_hash: &'a str,
 }
 
@@ -464,6 +518,15 @@ impl JsonlHashChainSink {
             session_seq: entry.session_seq,
             prev_session_hash: entry.prev_session_hash,
             pid: entry.pid,
+            response_redactions_count: entry.response_redactions_count,
+            redacted_categories: entry.redacted_categories,
+            injection_markers_stripped: entry.injection_markers_stripped,
+            sanitized_tools_count: entry.sanitized_tools_count,
+            quarantined_tools: entry.quarantined_tools,
+            window_call_count: entry.window_call_count,
+            window_mutation_count: entry.window_mutation_count,
+            cumulative_session_bytes: entry.cumulative_session_bytes,
+            cooldown_active: entry.cooldown_active,
             prev_hash: state.previous_hash.clone(),
             entry_hash: String::new(),
         };
@@ -835,6 +898,15 @@ fn calculate_hash(line: &AuditLogLine) -> Result<String, DeadboltError> {
         session_seq: line.session_seq,
         prev_session_hash: line.prev_session_hash.as_deref(),
         pid: line.pid,
+        response_redactions_count: line.response_redactions_count,
+        redacted_categories: line.redacted_categories.as_deref(),
+        injection_markers_stripped: line.injection_markers_stripped,
+        sanitized_tools_count: line.sanitized_tools_count,
+        quarantined_tools: line.quarantined_tools.as_deref(),
+        window_call_count: line.window_call_count,
+        window_mutation_count: line.window_mutation_count,
+        cumulative_session_bytes: line.cumulative_session_bytes,
+        cooldown_active: line.cooldown_active,
         prev_hash: &line.prev_hash,
     };
     let canonical_json = serde_json::to_vec(&material).map_err(|error| {
@@ -894,6 +966,15 @@ mod tests {
             session_seq: None,
             prev_session_hash: None,
             pid: None,
+            response_redactions_count: None,
+            redacted_categories: None,
+            injection_markers_stripped: None,
+            sanitized_tools_count: None,
+            quarantined_tools: None,
+            window_call_count: None,
+            window_mutation_count: None,
+            cumulative_session_bytes: None,
+            cooldown_active: None,
         }
     }
 

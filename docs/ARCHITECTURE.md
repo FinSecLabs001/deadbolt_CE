@@ -15,8 +15,8 @@ declarations or package feature sections. Workspace Clippy denies
 
 | Crate / manifest | Source inventory | Responsibility and entry points |
 |---|---|---|
-| `deadbolt` (`cli/Cargo.toml`) | `cli/src/main.rs`, `cli/src/config.rs`, `cli/tests/audit_pipeline.rs`, `cli/tests/scan.rs`, `cli/tests/release_workflow.rs` | CLI, read-only inventory, audit verification, and disk-backed integration tests. |
-| `deadbolt-core` (`crates/deadbolt-core/Cargo.toml`) | `src/audit.rs`, `broker.rs`, `control.rs`, `discovery.rs`, `error.rs`, `file_paths.rs`, `intent.rs`, `lib.rs`, `lineage.rs`, `policy.rs`, `proxy.rs`, `quota.rs`, `telemetry.rs` | Shared discovery, policy evaluation, canonical intent, mutation, path validation, quota, secret brokering, lineage, and audit. `telemetry` is private; discovery is public. |
+| `deadbolt` (`cli/Cargo.toml`) | `cli/src/main.rs`, `cli/src/config.rs`, `cli/src/packs.rs`, `cli/tests/audit_pipeline.rs`, `cli/tests/scan.rs`, `cli/tests/release_workflow.rs` | CLI, starter packs, read-only inventory, audit verification, and disk-backed integration tests. |
+| `deadbolt-core` (`crates/deadbolt-core/Cargo.toml`) | `src/audit.rs`, `broker.rs`, `circuit_breaker.rs`, `control.rs`, `discovery.rs`, `error.rs`, `file_paths.rs`, `intent.rs`, `lib.rs`, `lineage.rs`, `policy.rs`, `proxy.rs`, `quota.rs`, `response_scanner.rs`, `risk_signals.rs`, `telemetry.rs`, `tool_hygiene.rs` | Shared discovery, policy evaluation, canonical intent, mutation, path validation, quota, response/metadata scanners, circuit breakers, secret brokering, lineage, and audit. `telemetry` is private; discovery is public. |
 | `deadbolt-compiler` (`crates/deadbolt-compiler/Cargo.toml`) | `src/lib.rs` | YAML AgentPolicy schema and `compile_yaml`, which emits validated Rego. |
 | `deadbolt-mcp` (`crates/deadbolt-mcp/Cargo.toml`) | `src/lib.rs`, `src/protocol.rs`, `src/proxy.rs`; `tests/stdio_proxy.rs` | MCP JSON-RPC protocol types and the stdio proxy. Public proxy entry points include `McpStdioProxy::run` and `run_with_io`. |
 | `deadbolt-http` (`crates/deadbolt-http/Cargo.toml`) | `src/lib.rs`, `src/proxy.rs`; `tests/reverse_proxy.rs` | Axum HTTP reverse proxy and its configuration. Public entry points include `HttpReverseProxy::router`, `serve`, and `serve_with_shutdown`. |
@@ -109,6 +109,7 @@ only status, trusted key ID, and a digest of the signed envelope are stored.
 
 | Command | Runtime behavior |
 |---|---|
+| `init --pack <name> [--out <dir>] [--force]` | Generates `deadbolt.policy.yaml` and `deadbolt.toml` for `default`, `owasp-mcp-starter`, or `read-only-local`; validates YAML, refuses overwrite, stages files, and prints SHA-256 digests. |
 | `policy compile --in <path> --out <path>` | Reads YAML, calls `deadbolt_compiler::compile_yaml`, writes generated Rego (`main.rs:124-132`). |
 | `wrap-mcp --config <path> <command...>` | Loads config, policy text, evaluator, audit sink, quota, signer, and secret broker; configures and runs `McpStdioProxy` (`main.rs:133-170`). |
 | `proxy-http --config <path>` | Builds corresponding HTTP dependencies and runs `HttpReverseProxy` (`main.rs:171-195`). |
@@ -120,6 +121,73 @@ only status, trusted key ID, and a digest of the signed envelope are stored.
 Standalone Community Edition configuration rejects any set `control_plane_url`
 with a `ConfigError`; it is not silently accepted as a telemetry/control-plane
 integration (`cli/src/config.rs:274-280`).
+
+## Per-session circuit breakers
+
+The core `CircuitBreaker` maintains thread-safe sliding call and mutation
+windows plus cumulative session egress bytes. It uses explicit session IDs
+when available and otherwise uses a process-scoped fallback. Configurable
+thresholds cover calls, mutations, request/response payload sizes, session
+egress, window duration, and cooldown duration. MCP and HTTP proxy requests
+and upstream responses are checked before payloads are forwarded.
+
+Velocity trips use `CIRCUIT_BREAKER_VELOCITY`; payload trips use
+`CIRCUIT_BREAKER_VOLUME`. Fail-closed trips return denial and remain locked
+through cooldown. Shadow mode logs `Would Have Blocked` and continues
+execution. Telemetry persists session identity, window counts, cumulative
+bytes, cooldown status, and rule ID in the hash-chained JSONL audit log.
+
+## MCP tools/list metadata hygiene
+
+The MCP proxy sanitizes every advertised `tools/list` description and
+`inputSchema` property description before forwarding the catalog. Hidden
+Unicode controls, bidirectional overrides, tag characters, HTML/XML comments,
+and prompt-injection delimiters are removed. Configuration field
+`strict_metadata_hygiene = true` rejects and quarantines the unsafe tool or
+catalog instead.
+
+Tool names are normalized for exact collision checks, NFKC/homoglyph
+equivalence, and Levenshtein distance. Names at distance 1 or 2 from a pinned
+name are quarantined unless listed in `tool_name_allowlist`; pinned names may
+also be supplied by `pinned_tool_names`. MCP metadata findings are persisted
+as `sanitized_tools_count`, `quarantined_tools`, and
+`rule_id: tool_metadata_hygiene` in the canonical SHA-256 hash-chained JSONL
+audit log.
+
+## Starter packs and public distribution
+
+FinSec Labs Ltd. publishes the Apache-2.0 standalone Community Edition from
+https://github.com/FinSecLabs001/deadbolt_CE and public information is available
+at https://dboltsec.tech and https://app.dboltsec.tech. Security reports go to
+security@dboltsec.tech. External pull requests and contributions are closed.
+
+`deadbolt init --pack <name>` generates deterministic policy and TOML
+configurations for `default`, `owasp-mcp-starter`, and
+`read-only-local`. Generation validates with `deadbolt-compiler`,
+refuses overwrite unless `--force` is supplied, and prints SHA-256 file digests.
+
+The standalone binary has no external runtime dependency. It uses local policy,
+configuration, audit, quota, and optional signing state. The JSONL audit log is
+SHA-256 hash chained; optional Ed25519 node signing adds independently
+verifiable session/node attestations, not external full-log anchoring.
+
+## Inbound response scanning
+
+The shared `deadbolt-core` `ResponseScanner` inspects MCP `tools/call`
+JSON-RPC result frames and fully buffered HTTP upstream response bodies before
+they are returned to the agent. It removes prompt-injection delimiters and
+override phrases, strips the specified hidden Unicode ranges, and replaces
+credential, private-key, and password-bearing database URI material with
+category labels such as `[REDACTED:AWS_ACCESS_KEY_ID]`. The policy action is
+`redact_and_forward` by default; `fail_closed_block` returns an explicit policy
+denial, while `shadow` logs `Would Have Redacted/Blocked` and leaves the
+payload unchanged.
+
+Response scanner findings are recorded in the canonical, SHA-256 hash-chained
+JSONL audit log with `response_redactions_count`,
+`redacted_categories`, `injection_markers_stripped`, and
+`rule_id: inbound_response_scanner`. Categories and counts are persisted,
+never raw leaked values or response bodies.
 
 Compilation (`crates/deadbolt-compiler/src/lib.rs`) accepts a leading UTF-8
 BOM, rejects selected commercial-only fields, deserializes with unknown-field

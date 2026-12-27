@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "example-sandbox": {
+      "command": "deadbolt",
+      "args": [
+        "wrap-mcp",
+        "--config",
+        "deadbolt.toml",
+        "--",
+        "example-mcp-server"
+      ]
+    }
+  }
+}

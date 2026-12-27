@@ -1,0 +1,27 @@
+apiVersion: deadbolt.io/v1alpha1
+kind: AgentPolicy
+metadata:
+  name: filesystem-sandbox-example
+  version: "1.0.0"
+spec:
+  defaultAction: deny
+  responseScanner:
+    enabled: true
+    action: redact_and_forward
+  metadataHygiene:
+    strict: true
+  circuitBreaker:
+    windowSeconds: 60
+    maxCallsPerWindow: 80
+    maxMutationsPerWindow: 20
+    maxRequestBytes: 524288
+    maxResponseBytes: 524288
+    maxSessionEgressBytes: 5242880
+    cooldownSeconds: 60
+  tools:
+    - name: read_file
+      protocol: mcp
+      argumentConstraints:
+        path:
+          pathRoots:
+            - "sandbox/"

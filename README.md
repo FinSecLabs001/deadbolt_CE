@@ -1,9 +1,30 @@
 # Deadbolt
 
+Copyright © 2026 FinSec Labs Ltd. Licensed under the Apache License, Version 2.0.
+
+Project: https://dboltsec.tech  
+Application: https://app.dboltsec.tech  
+Security: security@dboltsec.tech
+
+External pull requests and contributions are closed. This repository is
+open-source and open to issue reports only through the provided bug and
+security/documentation templates. Use GitHub Issues for bug reports and
+security/documentation questions; report suspected vulnerabilities privately
+to [security@dboltsec.tech](mailto:security@dboltsec.tech).
+
 Deadbolt is a policy enforcement layer for MCP stdio servers and HTTP
 integrations. It evaluates requests with Rego, records decisions in a
 hash-chained JSONL audit log, and resolves upstream secrets only from explicitly
 allowlisted environment-variable prefixes.
+
+## Security and audit guarantees
+
+Deadbolt uses no external runtime dependency and runs as a single native binary.
+It requires only the local host configuration and policy/audit files. Audit
+records use a canonical, SHA-256 hash chain; mid-file tampering breaks
+verification, while optional Ed25519 node signing provides independently
+verified node/session attestations when the public key is protected externally.
+Full-file rewrite detection requires an externally anchored final hash.
 
 ## Threat model
 
@@ -36,6 +57,59 @@ HTTP client --> deadbolt proxy-http --> Rego policy + audit sink
 
 The CLI writes structured JSON logs to `stderr`; MCP JSON-RPC on `stdout`
 remains unpolluted.
+
+## Build and run
+
+The workspace package name is `deadbolt`, and its binary is named `deadbolt`.
+From the repository root, build every workspace member with:
+
+```sh
+cargo build --release --workspace
+```
+
+The release binary is `target/release/deadbolt` on Unix-like systems and
+`target/release/deadbolt.exe` on Windows. Prebuilt binaries are also published
+in [GitHub Releases](https://github.com/FinSecLabs001/deadbolt_CE/releases);
+verify downloaded archives using the release `SHA256SUMS.txt` and the published
+Sigstore Cosign signatures/provenance for the release artifacts.
+
+Run the built binary directly, for example:
+
+```sh
+target/release/deadbolt --license
+target/release/deadbolt scan --out inventory.jsonl
+target/release/deadbolt proxy-http --config deadbolt.toml
+```
+
+## Starter policy packs
+
+Generate a fail-closed starter in a target directory:
+
+```sh
+target/release/deadbolt init --pack default --out ./starter
+target/release/deadbolt init --pack owasp-mcp-starter --out ./starter
+target/release/deadbolt init --pack read-only-local --out ./starter
+```
+
+Use `--force` to replace `deadbolt.policy.yaml` and `deadbolt.toml`. The CLI
+prints the deterministic SHA-256 digest of every generated file.
+
+Runnable examples are under [`examples/`](examples/). Compile a policy with:
+
+```sh
+target/release/deadbolt policy compile --in examples/filesystem-sandbox.yaml --out policy.rego
+```
+
+## CLI synopsis
+
+- `init --pack default|owasp-mcp-starter|read-only-local [--out <dir>] [--force]`
+- `policy compile --in <yaml> --out <rego>`
+- `wrap-mcp --config <toml> [--mode enforce|shadow] -- <command> [args...]`
+- `proxy-http --config <toml> [--mode enforce|shadow]`
+- `verify-audit [--file <jsonl>] [<jsonl>...]`
+- `scan [--out <jsonl>] [--sign-config <toml>] [--draft-policy <yaml>] [--proc-root <dir>]`
+- `verify-scan --file <jsonl> --public-key <hex>`
+- `--license`
 
 ## MCP quickstart
 
@@ -249,10 +323,20 @@ Protect them accordingly. Custom policy evaluators should override
 includes present telemetry and tool names in the hash chain; absent fields are
 omitted so existing logs and hashes remain compatible.
 
+## Development checks
+
+From the workspace root, run:
+
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
 ## Security & Supply-Chain Integrity
 
-See [SECURITY.md](SECURITY.md) for supported versions and private vulnerability
-reporting.
+See [SECURITY.md](SECURITY.md) for supported versions. Report vulnerabilities
+privately to [security@dboltsec.tech](mailto:security@dboltsec.tech).
 
 Versioned GitHub Releases include platform-specific `deadbolt` binaries and
 archives, `SHA256SUMS.txt`, and a CycloneDX SBOM (`deadbolt-sbom.cdx.json`).
@@ -281,7 +365,12 @@ checksums and SBOM alongside the binaries.
 
 ## Licensing & Warranty Disclaimer
 
-Deadbolt Community Edition is licensed under Apache 2.0. Pro and Enterprise
+Deadbolt Community Edition is licensed under the Apache License, Version 2.0.
+External pull requests and contributions are currently closed. Report bugs or
+request changes through [GitHub Issues](https://github.com/FinSecLabs001/deadbolt_CE/issues);
+for commercial support or commercial tiers, visit https://dboltsec.tech.
+
+Pro and Enterprise
 commercial binaries, management consoles, and hardened kernel modules are
 proprietary software governed by the FinSec Labs Ltd. Commercial EULA
 (https://app.dboltsec.tech).

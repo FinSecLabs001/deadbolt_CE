@@ -14,12 +14,12 @@ use axum::{
 };
 use chrono::Utc;
 use deadbolt_core::{
-    AuditEntry, AuditSink, CanonicalIntent, DeadboltError, HttpMutationContext, LineageSession,
-    NodeSigner, NoopRequestMutator, PolicyDecision, PolicyEvaluator, QuotaManager, RequestMutator,
-    RiskSignalEnvelope, RiskSignalVerifier, SecretBroker, SessionHandoffToken,
-    sanitize_policy_reason,
+    AuditEntry, AuditSink, CanonicalIntent, CircuitBreaker, DeadboltError, HttpMutationContext,
+    LineageSession, NodeSigner, NoopRequestMutator, PolicyDecision, PolicyEvaluator, QuotaManager,
+    RequestMutator, ResponseScanner, RiskSignalEnvelope, RiskSignalVerifier, SecretBroker,
+    SessionHandoffToken, sanitize_policy_reason,
 };
-use futures_util::StreamExt;
+use hyper::body::Bytes;
 use hyper::header::{
     CONNECTION, CONTENT_LENGTH, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER,
     TRANSFER_ENCODING, UPGRADE,
@@ -126,6 +126,8 @@ pub struct HttpReverseProxy {
     node_signer: Option<Arc<NodeSigner>>,
     risk_signal_verifier: Option<Arc<RiskSignalVerifier>>,
     risk_signals_required: bool,
+    response_scanner: ResponseScanner,
+    circuit_breaker: Arc<CircuitBreaker>,
 }
 
 #[derive(Clone)]
@@ -140,6 +142,8 @@ struct ProxyState {
     node_signer: Option<Arc<NodeSigner>>,
     risk_signal_verifier: Option<Arc<RiskSignalVerifier>>,
     risk_signals_required: bool,
+    response_scanner: ResponseScanner,
+    circuit_breaker: Arc<CircuitBreaker>,
 }
 
 impl HttpReverseProxy {
@@ -161,6 +165,11 @@ impl HttpReverseProxy {
             node_signer: None,
             risk_signal_verifier: None,
             risk_signals_required: false,
+            response_scanner: ResponseScanner::default(),
+            circuit_breaker: Arc::new(CircuitBreaker::new(
+                deadbolt_core::CircuitBreakerConfig::default(),
+                false,
+            )),
         })
     }
 
@@ -194,6 +203,16 @@ impl HttpReverseProxy {
         self
     }
 
+    pub fn with_response_scanner(mut self, scanner: ResponseScanner) -> Self {
+        self.response_scanner = scanner;
+        self
+    }
+
+    pub fn with_circuit_breaker(mut self, breaker: Arc<CircuitBreaker>) -> Self {
+        self.circuit_breaker = breaker;
+        self
+    }
+
     pub fn router(&self) -> Router {
         let state = Arc::new(ProxyState {
             config: self.config.clone(),
@@ -206,6 +225,8 @@ impl HttpReverseProxy {
             node_signer: self.node_signer.clone(),
             risk_signal_verifier: self.risk_signal_verifier.clone(),
             risk_signals_required: self.risk_signals_required,
+            response_scanner: self.response_scanner.clone(),
+            circuit_breaker: Arc::clone(&self.circuit_breaker),
         });
         Router::new().fallback(any(proxy_handler)).with_state(state)
     }
@@ -370,6 +391,76 @@ async fn proxy_request(
             ));
         }
     };
+    let explicit_session = session
+        .as_ref()
+        .map(|session| session.session_id.to_string());
+    let circuit = state.circuit_breaker.inspect_request(
+        explicit_session.as_deref(),
+        body.len() as u64,
+        parts.method != Method::GET && parts.method != Method::HEAD,
+    );
+    if circuit.rule.rule_id().is_some()
+        && !state.circuit_breaker.shadow_mode()
+        && circuit.cooldown_active
+    {
+        let entry = AuditEntry {
+            timestamp: Utc::now(),
+            request_id,
+            actor: "http-client".to_owned(),
+            protocol: "http".to_owned(),
+            tool_name: None,
+            action: "http_request.circuit_breaker".to_owned(),
+            resource: parts.uri.path().to_owned(),
+            decision: "deny".to_owned(),
+            rule_id: circuit.rule.rule_id().map(str::to_owned),
+            schema_version: Some("0.1.0".to_owned()),
+            reason: Some("circuit breaker tripped".to_owned()),
+            raw_context_hash: None,
+            risk_signal_status: None,
+            risk_signal_key_id: None,
+            risk_signal_digest: None,
+            child_target_path: None,
+            child_target_sha256: None,
+            child_lockfile_path: None,
+            child_lockfile_sha256: None,
+            child_resolution_status: None,
+            child_executable: None,
+            child_arg_count: None,
+            shadow_telemetry: None,
+            node_id: None,
+            node_seq_num: None,
+            node_prev_hash: None,
+            agent_id: None,
+            session_id: explicit_session
+                .as_deref()
+                .and_then(|value| Uuid::parse_str(value).ok()),
+            session_seq: None,
+            prev_session_hash: None,
+            pid: None,
+            response_redactions_count: None,
+            redacted_categories: None,
+            injection_markers_stripped: None,
+            sanitized_tools_count: None,
+            quarantined_tools: None,
+            window_call_count: Some(circuit.window_call_count),
+            window_mutation_count: Some(circuit.window_mutation_count),
+            cumulative_session_bytes: Some(circuit.cumulative_session_bytes),
+            cooldown_active: Some(circuit.cooldown_active),
+        };
+        state.audit_sink.record(entry).await.map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error":"audit_recording_failed"}),
+            )
+        })?;
+        return Err(policy_denied(
+            request_id,
+            circuit.rule.rule_id().unwrap_or("CIRCUIT_BREAKER_VOLUME"),
+        ));
+    }
+    if circuit.rule.rule_id().is_some() && state.circuit_breaker.shadow_mode() {
+        tracing::warn!("Would Have Blocked HTTP request circuit breaker");
+    }
 
     let method = parts.method;
     let uri = parts.uri;
@@ -743,78 +834,135 @@ async fn proxy_request(
     let status = upstream_response.status();
     let mut headers = upstream_response.headers().clone();
     strip_hop_by_hop_headers(&mut headers);
-    let mut response_failure_audit = Some(ResponseStreamFailureAudit {
-        audit_sink: Arc::clone(&state.audit_sink),
-        intent: canonical_intent,
-        method: method.as_str().to_owned(),
-        uri_path: uri.path().to_owned(),
-        shadow_mode: state.policy_evaluator.shadow_mode(),
-        shadow_value_allowlist: state.shadow_value_allowlist.clone(),
-    });
-    let response_body = upstream_response.bytes_stream().then(move |chunk| {
-        let failure_audit = if chunk.is_err() {
-            response_failure_audit.take()
-        } else {
-            None
-        };
-        async move {
-            if let Some(failure_audit) = failure_audit {
-                failure_audit.record().await;
-            }
-            chunk
-        }
-    });
-    let body = Body::from_stream(response_body);
-    let mut response = Response::new(body);
-    *response.status_mut() = status;
-    *response.headers_mut() = headers;
-    Ok(response)
-}
-
-struct ResponseStreamFailureAudit {
-    audit_sink: Arc<dyn AuditSink>,
-    intent: CanonicalIntent,
-    method: String,
-    uri_path: String,
-    shadow_mode: bool,
-    shadow_value_allowlist: Vec<String>,
-}
-
-impl ResponseStreamFailureAudit {
-    async fn record(self) {
-        let request_id = self.intent.request_id;
-        let shadow_telemetry = self.shadow_mode.then(|| {
-            self.intent.shadow_telemetry_with_allowlist(
-                Some(&self.method),
-                Some(&self.uri_path),
-                &self.shadow_value_allowlist,
+    let response_bytes = match upstream_response.bytes().await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(%error, %request_id, "could not read upstream response body");
+            record_audit_failure(
+                state,
+                &canonical_intent,
+                "upstream_response_failed",
+                &method,
+                &uri,
+                session,
             )
-        });
-        let audit_sink = self.audit_sink;
+            .await?;
+            let body = Body::from_stream(futures_util::stream::once(async move {
+                Err::<Bytes, std::io::Error>(std::io::Error::other(
+                    "upstream response stream failed",
+                ))
+            }));
+            let mut response = Response::new(body);
+            *response.status_mut() = status;
+            *response.headers_mut() = headers;
+            return Ok(response);
+        }
+    };
+    let explicit_session = session
+        .as_ref()
+        .map(|session| session.session_id.to_string());
+    let circuit = state
+        .circuit_breaker
+        .inspect_response(explicit_session.as_deref(), response_bytes.len() as u64);
+    if circuit.rule.rule_id().is_some()
+        && !state.circuit_breaker.shadow_mode()
+        && circuit.cooldown_active
+    {
         let entry = AuditEntry {
-            timestamp: self.intent.timestamp,
+            timestamp: Utc::now(),
             request_id,
-            actor: self.intent.actor,
-            protocol: self.intent.protocol,
-            tool_name: self.intent.tool_name,
-            action: self.intent.action,
-            resource: self.intent.resource,
+            actor: "http-client".to_owned(),
+            protocol: "http".to_owned(),
+            tool_name: None,
+            action: "http_response.circuit_breaker".to_owned(),
+            resource: uri.path().to_owned(),
             decision: "deny".to_owned(),
-            rule_id: Some("upstream_response_failed".to_owned()),
+            rule_id: circuit.rule.rule_id().map(str::to_owned),
             schema_version: Some("0.1.0".to_owned()),
-            reason: Some("upstream_response_failed".to_owned()),
-            raw_context_hash: Some(self.intent.raw_context_hash),
-            risk_signal_status: self.intent.risk_signal_status,
-            risk_signal_key_id: self.intent.risk_signal_key_id,
-            risk_signal_digest: self.intent.risk_signal_digest,
-            child_target_path: self.intent.child_target_path,
-            child_target_sha256: self.intent.child_target_sha256,
-            child_lockfile_path: self.intent.child_lockfile_path,
-            child_lockfile_sha256: self.intent.child_lockfile_sha256,
-            child_resolution_status: self.intent.child_resolution_status,
-            child_executable: self.intent.child_executable,
-            child_arg_count: self.intent.child_arg_count,
-            shadow_telemetry,
+            reason: Some("circuit breaker tripped".to_owned()),
+            raw_context_hash: None,
+            risk_signal_status: None,
+            risk_signal_key_id: None,
+            risk_signal_digest: None,
+            child_target_path: None,
+            child_target_sha256: None,
+            child_lockfile_path: None,
+            child_lockfile_sha256: None,
+            child_resolution_status: None,
+            child_executable: None,
+            child_arg_count: None,
+            shadow_telemetry: None,
+            node_id: None,
+            node_seq_num: None,
+            node_prev_hash: None,
+            agent_id: None,
+            session_id: explicit_session
+                .as_deref()
+                .and_then(|value| Uuid::parse_str(value).ok()),
+            session_seq: None,
+            prev_session_hash: None,
+            pid: None,
+            response_redactions_count: None,
+            redacted_categories: None,
+            injection_markers_stripped: None,
+            sanitized_tools_count: None,
+            quarantined_tools: None,
+            window_call_count: Some(circuit.window_call_count),
+            window_mutation_count: Some(circuit.window_mutation_count),
+            cumulative_session_bytes: Some(circuit.cumulative_session_bytes),
+            cooldown_active: Some(circuit.cooldown_active),
+        };
+        state.audit_sink.record(entry).await.map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error":"audit_recording_failed"}),
+            )
+        })?;
+        return Err(policy_denied(
+            request_id,
+            circuit.rule.rule_id().unwrap_or("CIRCUIT_BREAKER_VOLUME"),
+        ));
+    }
+    if circuit.rule.rule_id().is_some() && state.circuit_breaker.shadow_mode() {
+        tracing::warn!("Would Have Blocked HTTP response circuit breaker");
+    }
+    let scan = state.response_scanner.inspect(&response_bytes);
+    if scan.response_redactions_count > 0 || scan.injection_markers_stripped > 0 {
+        if state.response_scanner.action() == deadbolt_core::ResponsePolicyAction::Shadow {
+            tracing::warn!("Would Have Redacted/Blocked inbound HTTP upstream response");
+        }
+        let decision = if scan.blocked { "deny" } else { "allow" };
+        let reason = if scan.blocked {
+            "inbound response scanner fail-closed block"
+        } else if state.response_scanner.action() == deadbolt_core::ResponsePolicyAction::Shadow {
+            "inbound response scanner shadow mode"
+        } else {
+            "inbound response scanner redacted and forwarded"
+        };
+        let entry = AuditEntry {
+            timestamp: canonical_intent.timestamp,
+            request_id,
+            actor: canonical_intent.actor.clone(),
+            protocol: canonical_intent.protocol.clone(),
+            tool_name: canonical_intent.tool_name.clone(),
+            action: "http_response_scan".to_owned(),
+            resource: uri.path().to_owned(),
+            decision: decision.to_owned(),
+            rule_id: Some("inbound_response_scanner".to_owned()),
+            schema_version: Some("0.1.0".to_owned()),
+            reason: Some(reason.to_owned()),
+            raw_context_hash: Some(canonical_intent.raw_context_hash.clone()),
+            risk_signal_status: canonical_intent.risk_signal_status.clone(),
+            risk_signal_key_id: canonical_intent.risk_signal_key_id.clone(),
+            risk_signal_digest: canonical_intent.risk_signal_digest.clone(),
+            child_target_path: canonical_intent.child_target_path.clone(),
+            child_target_sha256: canonical_intent.child_target_sha256.clone(),
+            child_lockfile_path: canonical_intent.child_lockfile_path.clone(),
+            child_lockfile_sha256: canonical_intent.child_lockfile_sha256.clone(),
+            child_resolution_status: canonical_intent.child_resolution_status.clone(),
+            child_executable: canonical_intent.child_executable.clone(),
+            child_arg_count: canonical_intent.child_arg_count,
+            shadow_telemetry: None,
             node_id: None,
             node_seq_num: None,
             node_prev_hash: None,
@@ -823,11 +971,53 @@ impl ResponseStreamFailureAudit {
             session_seq: None,
             prev_session_hash: None,
             pid: None,
+            response_redactions_count: Some(scan.response_redactions_count),
+            redacted_categories: Some(scan.redacted_categories.clone()),
+            injection_markers_stripped: Some(scan.injection_markers_stripped),
+            sanitized_tools_count: None,
+            quarantined_tools: None,
+            window_call_count: None,
+            window_mutation_count: None,
+            cumulative_session_bytes: None,
+            cooldown_active: None,
         };
-        if let Err(error) = audit_sink.record(entry).await {
-            tracing::error!(%error, %request_id, "could not audit upstream response failure");
+        state.audit_sink.record(entry).await.map_err(|error| {
+            tracing::error!(%error, %request_id, "could not audit inbound HTTP response");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "audit_recording_failed"}),
+            )
+        })?;
+        if scan.blocked {
+            return Err(policy_denied(request_id, "inbound_response_scanner"));
         }
     }
+    let final_body = if scan.response_redactions_count > 0 || scan.injection_markers_stripped > 0 {
+        if state.response_scanner.action() == deadbolt_core::ResponsePolicyAction::Shadow
+            || scan.blocked
+        {
+            response_bytes.to_vec()
+        } else {
+            scan.payload
+        }
+    } else {
+        response_bytes.to_vec()
+    };
+    headers.remove(CONTENT_LENGTH);
+    headers.insert(
+        CONTENT_LENGTH,
+        HeaderValue::from_str(&final_body.len().to_string()).map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "invalid_response_length"}),
+            )
+        })?,
+    );
+    let body = Body::from(final_body);
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    Ok(response)
 }
 
 fn http_session_key(request: &Request<Body>) -> Result<String, DeadboltError> {
@@ -1020,6 +1210,15 @@ async fn record_audit_entry(
         session_seq: None,
         prev_session_hash: None,
         pid: None,
+        response_redactions_count: None,
+        redacted_categories: None,
+        injection_markers_stripped: None,
+        sanitized_tools_count: None,
+        quarantined_tools: None,
+        window_call_count: None,
+        window_mutation_count: None,
+        cumulative_session_bytes: None,
+        cooldown_active: None,
     };
     let result = match (state.node_signer.as_ref(), session) {
         (Some(signer), Some(session)) => {

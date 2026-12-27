@@ -1,0 +1,25 @@
+# Sample single-upstream HTTP proxy configuration for readonly-api-agent.yaml.
+policy_path = "readonly-api-agent.yaml"
+audit_log_path = "readonly-api-agent-audit.jsonl"
+enforcement_mode = "enforce"
+allowed_env_prefixes = ["DEADBOLT_"]
+mcp_secret_names = []
+strict_metadata_hygiene = true
+
+[http_proxy]
+bind_address = "127.0.0.1:8080"
+upstream_url = "https://api.example.invalid"
+max_body_bytes = 1048576
+upstream_secret_name = "DEADBOLT_UPSTREAM_TOKEN"
+outbound_secret_header = "authorization"
+outbound_secret_prefix = "Bearer "
+allowed_private_hosts = []
+
+[circuit_breaker]
+window_seconds = 60
+max_calls_per_window = 60
+max_mutations_per_window = 0
+max_request_bytes = 262144
+max_response_bytes = 1048576
+max_session_egress_bytes = 8388608
+cooldown_seconds = 30

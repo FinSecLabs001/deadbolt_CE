@@ -67,6 +67,7 @@ pub trait PolicyEvaluator: Send + Sync {
 pub struct RegoEvaluator {
     policy_source: String,
     mode: EnforcementMode,
+    circuit_breaker: Option<crate::CircuitBreakerConfig>,
 }
 
 impl RegoEvaluator {
@@ -74,7 +75,13 @@ impl RegoEvaluator {
         Self {
             policy_source: policy_source.into(),
             mode,
+            circuit_breaker: None,
         }
+    }
+
+    pub fn with_circuit_breaker(mut self, config: crate::CircuitBreakerConfig) -> Self {
+        self.circuit_breaker = Some(config);
+        self
     }
 
     fn deny(&self, reason: impl Into<String>, rule_id: impl Into<String>) -> PolicyDecision {
@@ -134,6 +141,7 @@ impl PolicyEvaluator for RegoEvaluator {
             "parameters": intent.parameters,
             "raw_context_hash": intent.raw_context_hash,
             "risk_signals": intent.risk_signals,
+            "circuit_breaker": self.circuit_breaker,
         })));
 
         let decision = match engine.eval_query("data.deadbolt.authz.allow".to_owned(), false) {

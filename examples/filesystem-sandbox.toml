@@ -1,0 +1,17 @@
+# Sample MCP stdio proxy configuration for filesystem-sandbox.yaml.
+policy_path = "filesystem-sandbox.yaml"
+audit_log_path = "filesystem-sandbox-audit.jsonl"
+enforcement_mode = "enforce"
+allowed_env_prefixes = ["DEADBOLT_"]
+mcp_secret_names = []
+allowed_roots = ["sandbox"]
+strict_metadata_hygiene = true
+
+[circuit_breaker]
+window_seconds = 60
+max_calls_per_window = 80
+max_mutations_per_window = 20
+max_request_bytes = 524288
+max_response_bytes = 524288
+max_session_egress_bytes = 5242880
+cooldown_seconds = 60

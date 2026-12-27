@@ -1,0 +1,21 @@
+name: Bug Report
+description: Report a reproducible Deadbolt bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    attributes:
+      label: Description
+      description: What happened and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Reproduction
+      description: Include the command, configuration, and version.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Logs
+      description: Redact secrets and private environment values.

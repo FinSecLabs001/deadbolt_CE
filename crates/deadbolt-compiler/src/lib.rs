@@ -66,6 +66,12 @@ pub struct PolicySpec {
     #[serde(rename = "defaultAction")]
     pub default_action: DefaultAction,
     pub tools: Vec<ToolPolicy>,
+    #[serde(default, rename = "circuitBreaker")]
+    pub circuit_breaker: Option<CircuitBreakerPolicy>,
+    #[serde(default, rename = "responseScanner")]
+    pub response_scanner: Option<ResponseScannerPolicy>,
+    #[serde(default, rename = "metadataHygiene")]
+    pub metadata_hygiene: Option<MetadataHygienePolicy>,
     #[serde(default, rename = "inlineRego")]
     pub inline_rego: Option<String>,
 }
@@ -74,6 +80,51 @@ pub struct PolicySpec {
 #[serde(rename_all = "lowercase")]
 pub enum DefaultAction {
     Deny,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CircuitBreakerPolicy {
+    #[serde(default = "default_circuit_window", alias = "windowSeconds")]
+    pub window_seconds: u64,
+    #[serde(default, alias = "maxCallsPerWindow")]
+    pub max_calls_per_window: u64,
+    #[serde(default, alias = "maxMutationsPerWindow")]
+    pub max_mutations_per_window: u64,
+    #[serde(default, alias = "maxRequestBytes")]
+    pub max_request_bytes: u64,
+    #[serde(default, alias = "maxResponseBytes")]
+    pub max_response_bytes: u64,
+    #[serde(default, alias = "maxSessionEgressBytes")]
+    pub max_session_egress_bytes: u64,
+    #[serde(default = "default_circuit_cooldown", alias = "cooldownSeconds")]
+    pub cooldown_seconds: u64,
+}
+
+const fn default_circuit_window() -> u64 {
+    60
+}
+
+const fn default_circuit_cooldown() -> u64 {
+    30
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseScannerPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetadataHygienePolicy {
+    #[serde(default)]
+    pub strict: bool,
+    #[serde(default, alias = "toolNameAllowlist")]
+    pub tool_name_allowlist: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,6 +161,8 @@ pub struct ArgumentConstraint {
     #[serde(default)]
     pub eq: Option<Value>,
     #[serde(default)]
+    pub equals: Option<Value>,
+    #[serde(default)]
     pub neq: Option<Value>,
     #[serde(default)]
     pub lte: Option<Value>,
@@ -119,6 +172,18 @@ pub struct ArgumentConstraint {
     pub in_values: Option<Vec<Value>>,
     #[serde(default)]
     pub regex: Option<String>,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default, alias = "notIn")]
+    pub not_in_values: Option<Vec<Value>>,
+    #[serde(default)]
+    pub min: Option<Value>,
+    #[serde(default)]
+    pub max: Option<Value>,
+    #[serde(default, alias = "pathRoots")]
+    pub path_roots: Option<Vec<String>>,
+    #[serde(default, alias = "domainAllowlist")]
+    pub domain_allowlist: Option<Vec<String>>,
     #[serde(default, alias = "notContains")]
     pub not_contains: Option<String>,
 }
@@ -283,12 +348,19 @@ fn validate_argument_constraint(
 
 fn constraint_has_operator(constraint: &ArgumentConstraint) -> bool {
     constraint.eq.is_some()
+        || constraint.equals.is_some()
         || constraint.neq.is_some()
         || constraint.lte.is_some()
         || constraint.gte.is_some()
         || constraint.in_values.is_some()
         || constraint.regex.is_some()
         || constraint.not_contains.is_some()
+        || constraint.prefix.is_some()
+        || constraint.not_in_values.is_some()
+        || constraint.min.is_some()
+        || constraint.max.is_some()
+        || constraint.path_roots.is_some()
+        || constraint.domain_allowlist.is_some()
 }
 
 fn append_tool_rule(
@@ -359,6 +431,9 @@ fn append_argument_constraints(
     if let Some(value) = &constraint.eq {
         output.push_str(&format!("    {parameter} == {}\n", literal(value)?));
     }
+    if let Some(value) = &constraint.equals {
+        output.push_str(&format!("    {parameter} == {}\n", literal(value)?));
+    }
     if let Some(value) = &constraint.neq {
         output.push_str(&format!("    {parameter} != {}\n", literal(value)?));
     }
@@ -382,6 +457,32 @@ fn append_argument_constraints(
             "    not contains({parameter}, {})\n",
             literal(value)?
         ));
+    }
+    if let Some(value) = &constraint.prefix {
+        output.push_str(&format!(
+            "    startswith({parameter}, {})\n",
+            literal(value)?
+        ));
+    }
+    if let Some(values) = &constraint.not_in_values {
+        output.push_str(&format!("    not {parameter} in {}\n", literal(values)?));
+    }
+    if let Some(value) = &constraint.min {
+        output.push_str(&format!("    {parameter} >= {}\n", literal(value)?));
+    }
+    if let Some(value) = &constraint.max {
+        output.push_str(&format!("    {parameter} <= {}\n", literal(value)?));
+    }
+    if let Some(roots) = &constraint.path_roots {
+        for root in roots {
+            output.push_str(&format!(
+                "    startswith({parameter}, {})\n",
+                literal(root)?
+            ));
+        }
+    }
+    if let Some(domains) = &constraint.domain_allowlist {
+        output.push_str(&format!("    {parameter} in {}\n", literal(domains)?));
     }
     Ok(())
 }

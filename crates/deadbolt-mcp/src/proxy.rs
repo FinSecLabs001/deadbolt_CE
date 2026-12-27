@@ -11,9 +11,10 @@ use std::{
 use async_trait::async_trait;
 use chrono::Utc;
 use deadbolt_core::{
-    AuditEntry, AuditSink, CanonicalIntent, DeadboltError, FilePathGuard, LineageSession,
-    NodeSigner, NoopRequestMutator, PolicyDecision, PolicyEvaluator, QuotaManager, RequestMutator,
-    RiskSignalEnvelope, RiskSignalVerifier, SecretBroker, SessionHandoffToken, VerifiedRiskSignals,
+    AuditEntry, AuditSink, CanonicalIntent, CircuitBreaker, DeadboltError, FilePathGuard,
+    LineageSession, NodeSigner, NoopRequestMutator, PolicyDecision, PolicyEvaluator, QuotaManager,
+    RequestMutator, ResponseScanner, RiskSignalEnvelope, RiskSignalVerifier, SecretBroker,
+    SessionHandoffToken, ToolMetadataSanitizer, ToolNameGuard, VerifiedRiskSignals,
     sanitize_policy_reason,
 };
 use secrecy::ExposeSecret;
@@ -103,6 +104,14 @@ type ToolSchemaAuditHook = Arc<
 struct SchemaHooks {
     verifier: Option<ToolSchemaVerifier>,
     callback: Option<ToolSchemaPinCallback>,
+}
+
+struct ResponseHooks {
+    audit_sink: Arc<dyn AuditSink>,
+    scanner: ResponseScanner,
+    sanitizer: ToolMetadataSanitizer,
+    name_guard: ToolNameGuard,
+    circuit_breaker: Arc<CircuitBreaker>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -293,6 +302,10 @@ pub struct McpStdioProxy {
     tool_schema_pin_callback: Option<ToolSchemaPinCallback>,
     tool_schema_audit_hook: Option<ToolSchemaAuditHook>,
     require_pinned_tool_schemas: bool,
+    response_scanner: ResponseScanner,
+    metadata_sanitizer: ToolMetadataSanitizer,
+    tool_name_guard: ToolNameGuard,
+    circuit_breaker: Arc<CircuitBreaker>,
 }
 
 #[derive(Clone, Debug)]
@@ -339,6 +352,13 @@ impl McpStdioProxy {
             tool_schema_pin_callback: None,
             tool_schema_audit_hook: None,
             require_pinned_tool_schemas: false,
+            response_scanner: ResponseScanner::default(),
+            metadata_sanitizer: ToolMetadataSanitizer::default(),
+            tool_name_guard: ToolNameGuard::default(),
+            circuit_breaker: Arc::new(CircuitBreaker::new(
+                deadbolt_core::CircuitBreakerConfig::default(),
+                false,
+            )),
         }
     }
 
@@ -425,6 +445,27 @@ impl McpStdioProxy {
     ) -> Self {
         self.risk_signal_verifier = Some(verifier);
         self.risk_signals_required = required;
+        self
+    }
+
+    pub fn with_response_scanner(mut self, scanner: ResponseScanner) -> Self {
+        self.response_scanner = scanner;
+        self
+    }
+
+    pub fn with_metadata_hygiene(
+        mut self,
+        strict_metadata_hygiene: bool,
+        pinned_names: Vec<String>,
+        allowlisted_names: Vec<String>,
+    ) -> Self {
+        self.metadata_sanitizer = ToolMetadataSanitizer::new(strict_metadata_hygiene);
+        self.tool_name_guard = ToolNameGuard::new(pinned_names).with_allowlist(allowlisted_names);
+        self
+    }
+
+    pub fn with_circuit_breaker(mut self, breaker: Arc<CircuitBreaker>) -> Self {
+        self.circuit_breaker = breaker;
         self
     }
 
@@ -552,6 +593,15 @@ impl McpStdioProxy {
             callback: self.tool_schema_pin_callback.clone(),
         };
         let relay_signer = self.node_signer.clone();
+        let relay_audit = Arc::clone(&self.audit_sink);
+        let relay_scanner = self.response_scanner.clone();
+        let response_hooks = ResponseHooks {
+            audit_sink: relay_audit,
+            scanner: relay_scanner,
+            sanitizer: self.metadata_sanitizer.clone(),
+            name_guard: self.tool_name_guard.clone(),
+            circuit_breaker: Arc::clone(&self.circuit_breaker),
+        };
         let mut relay_task = tokio::spawn(async move {
             relay_child_stdout(
                 child_stdout,
@@ -560,6 +610,7 @@ impl McpStdioProxy {
                 relay_signer,
                 relay_schemas,
                 schema_hooks,
+                response_hooks,
             )
             .await
         });
@@ -1101,6 +1152,84 @@ impl McpStdioProxy {
                     input_line.zeroize();
                     *input_line = serialized?;
                 }
+                if request.method == "tools/call" {
+                    let explicit_session = match &self.active_lineage {
+                        Some(session) => Some(session.lock().await.session_id.to_string()),
+                        None => None,
+                    };
+                    let circuit = self.circuit_breaker.inspect_request(
+                        explicit_session.as_deref(),
+                        input_line.len() as u64,
+                        true,
+                    );
+                    if circuit.rule.rule_id().is_some()
+                        && !self.circuit_breaker.shadow_mode()
+                        && circuit.cooldown_active
+                    {
+                        let entry = AuditEntry {
+                            timestamp: Utc::now(),
+                            request_id: Uuid::new_v4(),
+                            actor: "mcp-agent".to_owned(),
+                            protocol: "mcp".to_owned(),
+                            tool_name: request.operation().ok().and_then(
+                                |operation| match operation {
+                                    McpOperation::ToolCall(params) => Some(params.name),
+                                    _ => None,
+                                },
+                            ),
+                            action: "tools/call.circuit_breaker".to_owned(),
+                            resource: "mcp://tools/call".to_owned(),
+                            decision: "deny".to_owned(),
+                            rule_id: circuit.rule.rule_id().map(str::to_owned),
+                            schema_version: Some("0.1.0".to_owned()),
+                            reason: Some("circuit breaker tripped".to_owned()),
+                            raw_context_hash: None,
+                            risk_signal_status: None,
+                            risk_signal_key_id: None,
+                            risk_signal_digest: None,
+                            child_target_path: None,
+                            child_target_sha256: None,
+                            child_lockfile_path: None,
+                            child_lockfile_sha256: None,
+                            child_resolution_status: None,
+                            child_executable: None,
+                            child_arg_count: None,
+                            shadow_telemetry: None,
+                            node_id: None,
+                            node_seq_num: None,
+                            node_prev_hash: None,
+                            agent_id: None,
+                            session_id: explicit_session
+                                .as_deref()
+                                .and_then(|value| Uuid::parse_str(value).ok()),
+                            session_seq: None,
+                            prev_session_hash: None,
+                            pid: None,
+                            response_redactions_count: None,
+                            redacted_categories: None,
+                            injection_markers_stripped: None,
+                            sanitized_tools_count: None,
+                            quarantined_tools: None,
+                            window_call_count: Some(circuit.window_call_count),
+                            window_mutation_count: Some(circuit.window_mutation_count),
+                            cumulative_session_bytes: Some(circuit.cumulative_session_bytes),
+                            cooldown_active: Some(circuit.cooldown_active),
+                        };
+                        self.audit_sink.record(entry).await?;
+                        self.write_error(
+                            &output,
+                            request.id.clone().unwrap_or(Value::Null),
+                            -32028,
+                            "circuit breaker tripped",
+                            Some(json!({"rule_id": circuit.rule.rule_id()})),
+                        )
+                        .await?;
+                        continue;
+                    }
+                    if circuit.rule.rule_id().is_some() && self.circuit_breaker.shadow_mode() {
+                        tracing::warn!("Would Have Blocked MCP tool call circuit breaker");
+                    }
+                }
                 child_stdin.write_all(&input_line).await.map_err(|error| {
                     DeadboltError::McpProxy(format!(
                         "could not forward MCP request to child: {error}"
@@ -1588,6 +1717,15 @@ impl McpStdioProxy {
             session_seq: None,
             prev_session_hash: None,
             pid: None,
+            response_redactions_count: None,
+            redacted_categories: None,
+            injection_markers_stripped: None,
+            sanitized_tools_count: None,
+            quarantined_tools: None,
+            window_call_count: None,
+            window_mutation_count: None,
+            cumulative_session_bytes: None,
+            cooldown_active: None,
         }
     }
 
@@ -1725,6 +1863,7 @@ async fn relay_child_stdout<W>(
     signer: Option<Arc<NodeSigner>>,
     schema_state: Arc<Mutex<SchemaState>>,
     schema_hooks: SchemaHooks,
+    response_hooks: ResponseHooks,
 ) -> Result<(), DeadboltError>
 where
     W: AsyncWrite + Unpin + Send,
@@ -1756,6 +1895,93 @@ where
                     continue;
                 }
                 state.inflight.remove(&id.to_string());
+                if frame.pointer("/result/tools").is_some()
+                    && let Some(tools) = frame
+                        .pointer("/result/tools")
+                        .and_then(Value::as_array)
+                        .cloned()
+                {
+                    let metadata = response_hooks.sanitizer.sanitize_tools_list(&tools);
+                    let (tools, mut quarantined) =
+                        response_hooks.name_guard.quarantine(&metadata.tools);
+                    quarantined.extend(metadata.quarantined_tools);
+
+                    if metadata.strict_rejected
+                        && response_hooks.sanitizer.strict_metadata_hygiene()
+                    {
+                        frame = serde_json::to_value(JsonRpcResponse::error(
+                            id.clone(),
+                            -32003,
+                            "tool catalog rejected by strict metadata hygiene",
+                            Some(json!({"rule_id":"tool_metadata_hygiene"})),
+                        ))
+                        .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
+                    } else {
+                        frame["result"]["tools"] = Value::Array(tools);
+                    }
+
+                    if metadata.sanitized_tools_count > 0 || !quarantined.is_empty() {
+                        let quarantined_values = quarantined
+                            .iter()
+                            .filter_map(|item| serde_json::to_value(item).ok())
+                            .collect::<Vec<_>>();
+                        let entry = AuditEntry {
+                            timestamp: Utc::now(),
+                            request_id: Uuid::new_v4(),
+                            actor: "mcp-agent".to_owned(),
+                            protocol: "mcp".to_owned(),
+                            tool_name: None,
+                            action: "tools/list.metadata_hygiene".to_owned(),
+                            resource: "mcp://tools/list".to_owned(),
+                            decision: if metadata.strict_rejected {
+                                "deny"
+                            } else {
+                                "allow"
+                            }
+                            .to_owned(),
+                            rule_id: Some("tool_metadata_hygiene".to_owned()),
+                            schema_version: Some("0.1.0".to_owned()),
+                            reason: Some(
+                                if metadata.strict_rejected {
+                                    "strict_metadata_hygiene_rejected"
+                                } else {
+                                    "metadata_sanitized_or_quarantined"
+                                }
+                                .to_owned(),
+                            ),
+                            raw_context_hash: None,
+                            risk_signal_status: None,
+                            risk_signal_key_id: None,
+                            risk_signal_digest: None,
+                            child_target_path: None,
+                            child_target_sha256: None,
+                            child_lockfile_path: None,
+                            child_lockfile_sha256: None,
+                            child_resolution_status: None,
+                            child_executable: None,
+                            child_arg_count: None,
+                            shadow_telemetry: None,
+                            node_id: None,
+                            node_seq_num: None,
+                            node_prev_hash: None,
+                            agent_id: None,
+                            session_id: None,
+                            session_seq: None,
+                            prev_session_hash: None,
+                            pid: None,
+                            response_redactions_count: None,
+                            redacted_categories: None,
+                            injection_markers_stripped: None,
+                            sanitized_tools_count: Some(metadata.sanitized_tools_count),
+                            quarantined_tools: Some(quarantined_values),
+                            window_call_count: None,
+                            window_mutation_count: None,
+                            cumulative_session_bytes: None,
+                            cooldown_active: None,
+                        };
+                        response_hooks.audit_sink.record(entry).await?;
+                    }
+                }
                 if let Some(pending) = state.pending.remove(&id.to_string())
                     && frame.get("result").is_some()
                     && let Err(failure) = inspect_tool_schemas(
@@ -1788,6 +2014,155 @@ where
                     }
                 }
                 drop(state);
+                let scan_payload = serde_json::to_vec(&frame)
+                    .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
+                if frame.get("result").is_some() {
+                    let explicit_session =
+                        pending_tokens.lock().await.get(&id.to_string()).cloned();
+                    let session_id = if let Some(session) = explicit_session {
+                        Some(session.lock().await.session_id.to_string())
+                    } else {
+                        None
+                    };
+                    let circuit = response_hooks
+                        .circuit_breaker
+                        .inspect_response(session_id.as_deref(), scan_payload.len() as u64);
+                    if circuit.rule.rule_id().is_some()
+                        && !response_hooks.circuit_breaker.shadow_mode()
+                        && circuit.cooldown_active
+                    {
+                        let entry = AuditEntry {
+                            timestamp: Utc::now(),
+                            request_id: Uuid::new_v4(),
+                            actor: "mcp-agent".to_owned(),
+                            protocol: "mcp".to_owned(),
+                            tool_name: None,
+                            action: "tools/call.response.circuit_breaker".to_owned(),
+                            resource: "mcp://tools/call".to_owned(),
+                            decision: "deny".to_owned(),
+                            rule_id: circuit.rule.rule_id().map(str::to_owned),
+                            schema_version: Some("0.1.0".to_owned()),
+                            reason: Some("circuit breaker tripped".to_owned()),
+                            raw_context_hash: None,
+                            risk_signal_status: None,
+                            risk_signal_key_id: None,
+                            risk_signal_digest: None,
+                            child_target_path: None,
+                            child_target_sha256: None,
+                            child_lockfile_path: None,
+                            child_lockfile_sha256: None,
+                            child_resolution_status: None,
+                            child_executable: None,
+                            child_arg_count: None,
+                            shadow_telemetry: None,
+                            node_id: None,
+                            node_seq_num: None,
+                            node_prev_hash: None,
+                            agent_id: None,
+                            session_id: session_id
+                                .as_deref()
+                                .and_then(|value| Uuid::parse_str(value).ok()),
+                            session_seq: None,
+                            prev_session_hash: None,
+                            pid: None,
+                            response_redactions_count: None,
+                            redacted_categories: None,
+                            injection_markers_stripped: None,
+                            sanitized_tools_count: None,
+                            quarantined_tools: None,
+                            window_call_count: Some(circuit.window_call_count),
+                            window_mutation_count: Some(circuit.window_mutation_count),
+                            cumulative_session_bytes: Some(circuit.cumulative_session_bytes),
+                            cooldown_active: Some(circuit.cooldown_active),
+                        };
+                        response_hooks.audit_sink.record(entry).await?;
+                        frame = serde_json::to_value(JsonRpcResponse::error(
+                            id.clone(),
+                            -32028,
+                            "circuit breaker tripped",
+                            Some(json!({"rule_id": circuit.rule.rule_id()})),
+                        ))
+                        .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
+                    } else if circuit.rule.rule_id().is_some()
+                        && response_hooks.circuit_breaker.shadow_mode()
+                    {
+                        tracing::warn!("Would Have Blocked MCP tool response circuit breaker");
+                    }
+                }
+                let scan = response_hooks.scanner.inspect(&scan_payload);
+                if scan.response_redactions_count > 0 || scan.injection_markers_stripped > 0 {
+                    if response_hooks.scanner.action()
+                        == deadbolt_core::ResponsePolicyAction::Shadow
+                    {
+                        tracing::warn!("Would Have Redacted/Blocked inbound MCP tool response");
+                    }
+                    let (decision, reason) = if scan.blocked {
+                        ("deny", "inbound response scanner fail-closed block")
+                    } else if response_hooks.scanner.action()
+                        == deadbolt_core::ResponsePolicyAction::Shadow
+                    {
+                        ("allow", "inbound response scanner shadow mode")
+                    } else {
+                        ("allow", "inbound response scanner redacted and forwarded")
+                    };
+                    let entry = AuditEntry {
+                        timestamp: Utc::now(),
+                        request_id: Uuid::new_v4(),
+                        actor: "mcp-agent".to_owned(),
+                        protocol: "mcp".to_owned(),
+                        tool_name: None,
+                        action: "tools/call.response_scan".to_owned(),
+                        resource: "mcp://tools/call".to_owned(),
+                        decision: decision.to_owned(),
+                        rule_id: Some("inbound_response_scanner".to_owned()),
+                        schema_version: Some("0.1.0".to_owned()),
+                        reason: Some(reason.to_owned()),
+                        raw_context_hash: None,
+                        risk_signal_status: None,
+                        risk_signal_key_id: None,
+                        risk_signal_digest: None,
+                        child_target_path: None,
+                        child_target_sha256: None,
+                        child_lockfile_path: None,
+                        child_lockfile_sha256: None,
+                        child_resolution_status: None,
+                        child_executable: None,
+                        child_arg_count: None,
+                        shadow_telemetry: None,
+                        node_id: None,
+                        node_seq_num: None,
+                        node_prev_hash: None,
+                        agent_id: None,
+                        session_id: None,
+                        session_seq: None,
+                        prev_session_hash: None,
+                        pid: None,
+                        response_redactions_count: Some(scan.response_redactions_count),
+                        redacted_categories: Some(scan.redacted_categories.clone()),
+                        injection_markers_stripped: Some(scan.injection_markers_stripped),
+                        sanitized_tools_count: None,
+                        quarantined_tools: None,
+                        window_call_count: None,
+                        window_mutation_count: None,
+                        cumulative_session_bytes: None,
+                        cooldown_active: None,
+                    };
+                    response_hooks.audit_sink.record(entry).await?;
+                    if scan.blocked {
+                        frame = serde_json::to_value(JsonRpcResponse::error(
+                            id.clone(),
+                            -32002,
+                            "inbound response blocked by policy",
+                            Some(json!({"rule_id": "inbound_response_scanner"})),
+                        ))
+                        .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
+                    } else if response_hooks.scanner.action()
+                        != deadbolt_core::ResponsePolicyAction::Shadow
+                    {
+                        frame = serde_json::from_slice::<Value>(&scan.payload)
+                            .map_err(|error| DeadboltError::McpProtocol(error.to_string()))?;
+                    }
+                }
                 if let Some(signer) = &signer {
                     let session = pending_tokens
                         .lock()

@@ -1,0 +1,32 @@
+apiVersion: deadbolt.io/v1alpha1
+kind: AgentPolicy
+metadata:
+  name: readonly-api-agent-example
+  version: "1.0.0"
+spec:
+  defaultAction: deny
+  responseScanner:
+    enabled: true
+    action: redact_and_forward
+  metadataHygiene:
+    strict: true
+  circuitBreaker:
+    windowSeconds: 60
+    maxCallsPerWindow: 60
+    maxMutationsPerWindow: 0
+    maxRequestBytes: 262144
+    maxResponseBytes: 1048576
+    maxSessionEgressBytes: 8388608
+    cooldownSeconds: 30
+  tools:
+    - name: http_read
+      protocol: http
+      httpRules:
+        methods:
+          - GET
+          - HEAD
+        urlPattern: "^/api/"
+        argumentConstraints:
+          host:
+            domainAllowlist:
+              - "api.example.invalid"

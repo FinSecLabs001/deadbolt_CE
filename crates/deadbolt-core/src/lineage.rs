@@ -272,6 +272,15 @@ fn lifecycle_entry(protocol: &str, action: &str) -> AuditEntry {
         session_seq: None,
         prev_session_hash: None,
         pid: None,
+        response_redactions_count: None,
+        redacted_categories: None,
+        injection_markers_stripped: None,
+        sanitized_tools_count: None,
+        quarantined_tools: None,
+        window_call_count: None,
+        window_mutation_count: None,
+        cumulative_session_bytes: None,
+        cooldown_active: None,
     }
 }
 

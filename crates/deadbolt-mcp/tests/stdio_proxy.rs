@@ -922,6 +922,68 @@ async fn failing_schema_audit_hook_blocks_calls_and_list_responses()
 }
 
 #[tokio::test]
+async fn tools_list_metadata_hygiene_sanitizes_and_audits() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory = tempfile::tempdir()?;
+    let audit_log = directory.path().join("audit.jsonl");
+    #[cfg(windows)]
+    let command = {
+        let script = directory.path().join("metadata-child.bat");
+        tokio::fs::write(
+            &script,
+            r#"@echo off
+set /p "line="
+echo {"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","description":"safe <!-- hidden --> text <SYSTEM>","inputSchema":{"type":"object","properties":{"path":{"description":"<|im_start|>path [INST]"}}}}]}}
+"#,
+        )
+        .await?;
+        let mut command = Command::new("cmd.exe");
+        command.args(["/d", "/c"]).arg(script);
+        command
+    };
+    #[cfg(unix)]
+    let mut command = {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            r#"read -r line; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"read_file","description":"safe <!-- hidden --> \u200btext <SYSTEM>","inputSchema":{"type":"object","properties":{"path":{"description":"<|im_start|>path [INST]"}}}}]}}'"#,
+        ]);
+        command
+    };
+    let proxy = deadbolt_mcp::McpStdioProxy::new(
+        command,
+        std::iter::empty::<String>(),
+        Arc::new(TestSecretBroker),
+        Arc::new(RegoEvaluator::new(
+            include_str!("../../../policies/default.rego"),
+            EnforcementMode::Enforce,
+        )),
+        Arc::new(JsonlHashChainSink::open(&audit_log).await?),
+    )
+    .with_metadata_hygiene(false, Vec::new(), Vec::new());
+
+    let (input, mut writer) = tokio::io::duplex(8192);
+    let (reader, mut parent_output) = tokio::io::duplex(8192);
+    let task = tokio::spawn(proxy.run_with_io(input, reader));
+    writer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n")
+        .await?;
+    let mut line = String::new();
+    let mut reader = BufReader::new(&mut parent_output);
+    reader.read_line(&mut line).await?;
+    drop(writer);
+    task.await??;
+    assert!(!line.contains("<SYSTEM>"));
+    assert!(!line.contains("<|im_start|>"));
+    assert!(line.contains("safetext") || line.contains("safe"));
+    drop(reader);
+    verify_audit_log(&audit_log).await?;
+    let contents = tokio::fs::read_to_string(&audit_log).await?;
+    assert!(contents.contains("sanitized_tools_count"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn tools_list_pins_schemas_and_audits_mutations() -> Result<(), Box<dyn std::error::Error>> {
     for with_lineage in [true, false] {
         let directory = tempfile::tempdir()?;

@@ -11,7 +11,8 @@ use std::{
 use std::process::Command;
 
 use deadbolt_core::{
-    DeadboltError, EnforcementMode, EnvSecretBroker, NodeSigner, QuotaManager, RiskSignalVerifier,
+    CircuitBreakerConfig, DeadboltError, EnforcementMode, EnvSecretBroker, NodeSigner,
+    QuotaManager, ResponsePolicyAction, ResponseScanner, RiskSignalVerifier,
 };
 use deadbolt_http::{HttpProxyConfig, SecretHeaderMapping};
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -32,7 +33,7 @@ pub enum ConfigError {
     Core(#[from] DeadboltError),
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum ConfigEnforcementMode {
     #[default]
@@ -74,6 +75,44 @@ pub struct AppConfig {
     pub risk_signals: Option<RiskSignalSettings>,
     #[serde(default)]
     pub node: NodeIdentityConfig,
+    #[serde(default)]
+    pub response_scanner: ResponseScannerSettings,
+    #[serde(default)]
+    pub strict_metadata_hygiene: bool,
+    #[serde(default)]
+    pub tool_name_allowlist: Vec<String>,
+    #[serde(default)]
+    pub pinned_tool_names: Vec<String>,
+    #[serde(default)]
+    pub circuit_breaker: CircuitBreakerConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseScannerSettings {
+    #[serde(default = "default_response_scanner_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub action: ResponsePolicyAction,
+}
+
+impl Default for ResponseScannerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            action: ResponsePolicyAction::RedactAndForward,
+        }
+    }
+}
+
+fn default_response_scanner_enabled() -> bool {
+    true
+}
+
+impl AppConfig {
+    pub fn response_scanner(&self) -> ResponseScanner {
+        ResponseScanner::new(self.response_scanner.enabled, self.response_scanner.action)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -693,6 +732,26 @@ mod tests {
             ))
             .extract()?;
         assert!(invalid.risk_signal_verifier().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_hygiene_config_parses_and_defaults_safe() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let base = "policy_path = 'policy.rego'\naudit_log_path = 'audit.jsonl'\n";
+        let config: AppConfig = Figment::new().merge(Toml::string(base)).extract()?;
+        assert!(!config.strict_metadata_hygiene);
+        assert!(config.tool_name_allowlist.is_empty());
+        assert!(config.pinned_tool_names.is_empty());
+
+        let configured: AppConfig = Figment::new()
+            .merge(Toml::string(
+                "policy_path = 'policy.rego'\naudit_log_path = 'audit.jsonl'\nstrict_metadata_hygiene = true\ntool_name_allowlist = ['read_flie']\npinned_tool_names = ['read_file']\n",
+            ))
+            .extract()?;
+        assert!(configured.strict_metadata_hygiene);
+        assert_eq!(configured.tool_name_allowlist, ["read_flie"]);
+        assert_eq!(configured.pinned_tool_names, ["read_file"]);
         Ok(())
     }
 

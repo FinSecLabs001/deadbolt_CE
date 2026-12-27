@@ -1,4 +1,5 @@
 mod config;
+mod packs;
 
 use std::{error::Error, ffi::OsString, io::Write, path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -6,8 +7,8 @@ use clap::{Parser, Subcommand};
 use config::{AppConfig, ConfigEnforcementMode};
 use deadbolt_core::discovery::{ScanPaths, draft_policy, scan, sign_inventory, verify_inventory};
 use deadbolt_core::{
-    AuditSink, EnforcementMode, EnvSecretBroker, JsonlHashChainSink, PolicyEvaluator, QuotaManager,
-    QuotaMode, RegoEvaluator, SecretBroker, verify_audit_logs,
+    AuditSink, CircuitBreaker, EnforcementMode, EnvSecretBroker, JsonlHashChainSink,
+    PolicyEvaluator, QuotaManager, QuotaMode, RegoEvaluator, SecretBroker, verify_audit_logs,
 };
 use deadbolt_http::HttpReverseProxy;
 use deadbolt_mcp::McpStdioProxy;
@@ -36,6 +37,15 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Generate a verified starter policy and configuration pack.
+    Init {
+        #[arg(long)]
+        pack: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+    },
     /// Compile an AgentPolicy YAML file into validated Rego.
     Policy {
         #[command(subcommand)]
@@ -45,6 +55,8 @@ enum Commands {
     WrapMcp {
         #[arg(long)]
         config: PathBuf,
+        #[arg(long, value_enum)]
+        mode: Option<ConfigEnforcementMode>,
         #[arg(last = true, required = true, num_args = 1..)]
         wrapped_command: Vec<OsString>,
     },
@@ -52,6 +64,8 @@ enum Commands {
     ProxyHttp {
         #[arg(long)]
         config: PathBuf,
+        #[arg(long, value_enum)]
+        mode: Option<ConfigEnforcementMode>,
     },
     /// Verify every entry in a JSONL audit chain.
     VerifyAudit {
@@ -122,6 +136,15 @@ fn print_license() -> ExitCode {
 
 async fn execute(cli: Cli) -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     match cli.command.ok_or("a subcommand is required")? {
+        Commands::Init { pack, out, force } => {
+            let out = out.unwrap_or_else(|| PathBuf::from("."));
+            let files = packs::generate(&out, &pack, force)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+            for (path, digest) in files {
+                println!("{path}\tsha256:{digest}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Policy { command } => match command {
             PolicyCommands::Compile { input, output } => {
                 let yaml = std::fs::read_to_string(&input)?;
@@ -133,23 +156,35 @@ async fn execute(cli: Cli) -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
         },
         Commands::WrapMcp {
             config: config_path,
+            mode,
             wrapped_command,
         } => {
             let config = AppConfig::load(&config_path)?;
+            let response_scanner = config.response_scanner().with_shadow_mode(
+                mode.is_some_and(|value| matches!(value, ConfigEnforcementMode::Shadow))
+                    || config.enforcement_mode == ConfigEnforcementMode::Shadow,
+            );
+            let circuit_breaker = Arc::new(CircuitBreaker::new(
+                config.circuit_breaker.clone(),
+                mode.is_some_and(|value| matches!(value, ConfigEnforcementMode::Shadow))
+                    || config.enforcement_mode == ConfigEnforcementMode::Shadow,
+            ));
             let risk_verifier = config.risk_signal_verifier()?;
             let risk_signals_required = config.risk_signals_required();
             let quota = QuotaManager::open_default(QuotaMode::Community)?;
             let node_signer = config.node_signer(&quota)?;
             let policy_source = std::fs::read_to_string(&config.policy_path)?;
-            let policy: Arc<dyn PolicyEvaluator> = Arc::new(RegoEvaluator::new(
-                policy_source,
-                enforcement_mode(config.enforcement_mode),
-            ));
+            let policy: Arc<dyn PolicyEvaluator> = Arc::new(
+                RegoEvaluator::new(
+                    policy_source,
+                    enforcement_mode(mode.unwrap_or(config.enforcement_mode)),
+                )
+                .with_circuit_breaker(config.circuit_breaker.clone()),
+            );
             let audit_sink: Arc<dyn AuditSink> =
                 Arc::new(JsonlHashChainSink::open(&config.audit_log_path).await?);
             let secret_broker: Arc<dyn SecretBroker> =
                 Arc::new(EnvSecretBroker::new(config.allowed_env_prefixes)?);
-
             let mut command_parts = wrapped_command.into_iter();
             let executable = command_parts
                 .next()
@@ -163,6 +198,13 @@ async fn execute(cli: Cli) -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
                 policy,
                 audit_sink,
             )
+            .with_response_scanner(response_scanner)
+            .with_circuit_breaker(Arc::clone(&circuit_breaker))
+            .with_metadata_hygiene(
+                config.strict_metadata_hygiene,
+                config.pinned_tool_names.clone(),
+                config.tool_name_allowlist.clone(),
+            )
             .with_shadow_value_allowlist(config.shadow_value_allowlist)
             .with_allowed_roots(config.allowed_roots)
             .with_quota(quota)
@@ -175,18 +217,31 @@ async fn execute(cli: Cli) -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
         }
         Commands::ProxyHttp {
             config: config_path,
+            mode,
         } => {
             let config = AppConfig::load(&config_path)?;
+            let response_scanner = config.response_scanner().with_shadow_mode(
+                mode.is_some_and(|value| matches!(value, ConfigEnforcementMode::Shadow))
+                    || config.enforcement_mode == ConfigEnforcementMode::Shadow,
+            );
+            let circuit_breaker = Arc::new(CircuitBreaker::new(
+                config.circuit_breaker.clone(),
+                mode.is_some_and(|value| matches!(value, ConfigEnforcementMode::Shadow))
+                    || config.enforcement_mode == ConfigEnforcementMode::Shadow,
+            ));
             let risk_verifier = config.risk_signal_verifier()?;
             let risk_signals_required = config.risk_signals_required();
             let quota = QuotaManager::open_default(QuotaMode::Community)?;
             let node_signer = config.node_signer(&quota)?;
             let proxy_config = config.http_proxy_config()?;
             let policy_source = std::fs::read_to_string(&config.policy_path)?;
-            let policy: Arc<dyn PolicyEvaluator> = Arc::new(RegoEvaluator::new(
-                policy_source,
-                enforcement_mode(config.enforcement_mode),
-            ));
+            let policy: Arc<dyn PolicyEvaluator> = Arc::new(
+                RegoEvaluator::new(
+                    policy_source,
+                    enforcement_mode(mode.unwrap_or(config.enforcement_mode)),
+                )
+                .with_circuit_breaker(config.circuit_breaker.clone()),
+            );
             let audit_sink: Arc<dyn AuditSink> =
                 Arc::new(JsonlHashChainSink::open(&config.audit_log_path).await?);
             let secret_broker: Arc<dyn SecretBroker> =
@@ -194,6 +249,8 @@ async fn execute(cli: Cli) -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
             let mut proxy = HttpReverseProxy::new(proxy_config, policy, audit_sink, secret_broker)?
                 .with_quota(quota)
                 .with_node_signer(node_signer)
+                .with_response_scanner(response_scanner)
+                .with_circuit_breaker(circuit_breaker)
                 .with_shadow_value_allowlist(config.shadow_value_allowlist);
             if let Some(verifier) = risk_verifier {
                 proxy = proxy.with_risk_signal_verifier(verifier, risk_signals_required);
@@ -365,6 +422,25 @@ mod tests {
                 }),
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn init_pack_arguments_parse() {
+        assert!(matches!(
+            Cli::try_parse_from([
+                "deadbolt",
+                "init",
+                "--pack",
+                "owasp-mcp-starter",
+                "--out",
+                "starter",
+                "--force"
+            ]),
+            Ok(Cli {
+                command: Some(super::Commands::Init { pack, force: true, .. }),
+                ..
+            }) if pack == "owasp-mcp-starter"
         ));
     }
 
