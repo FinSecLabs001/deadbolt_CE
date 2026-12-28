@@ -44,6 +44,156 @@ impl PolicyEvaluator for CapturingEvaluator {
     }
 }
 
+struct AuthEchoEvaluator(Arc<tokio::sync::Mutex<Vec<CanonicalIntent>>>);
+
+#[async_trait]
+impl PolicyEvaluator for AuthEchoEvaluator {
+    async fn evaluate(&self, intent: &CanonicalIntent) -> Result<PolicyDecision, DeadboltError> {
+        self.0.lock().await.push(intent.clone());
+        Ok(PolicyDecision::Allow {
+            rule_id: intent
+                .caller_auth_header
+                .as_deref()
+                .and_then(|header| header.strip_prefix("Bearer "))
+                .unwrap_or("test")
+                .to_owned(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn caller_authorization_is_request_scoped_and_not_forwarded_or_audited()
+-> Result<(), Box<dyn std::error::Error>> {
+    const MARKER: &str = "DEADBOLT_TEST_MCP_CALLER_AUTH_CHILD";
+    if std::env::var_os(MARKER).is_none() {
+        for fallback in [false, true] {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command.args([
+                "--exact",
+                "caller_authorization_is_request_scoped_and_not_forwarded_or_audited",
+            ]);
+            command.env(MARKER, "1");
+            if fallback {
+                command.env("DEADBOLT_MCP_CALLER_TOKEN", "Bearer fallback-test-token");
+            } else {
+                command.env_remove("DEADBOLT_MCP_CALLER_TOKEN");
+            }
+            assert!(command.status()?.success());
+        }
+        return Ok(());
+    }
+
+    let fallback = std::env::var("DEADBOLT_MCP_CALLER_TOKEN").ok();
+    for (authorization, expected) in [
+        (
+            Some(json!("Bearer request-test-token")),
+            Some("Bearer request-test-token"),
+        ),
+        (None, fallback.as_deref()),
+    ] {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("audit.jsonl");
+        let child_log = directory.path().join("child.log");
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let proxy = deadbolt_mcp::McpStdioProxy::new(
+            responding_child(&child_log).await?,
+            std::iter::empty::<String>(),
+            Arc::new(TestSecretBroker),
+            Arc::new(AuthEchoEvaluator(captured.clone())),
+            Arc::new(JsonlHashChainSink::open(&path).await?),
+        );
+        let mut request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"data/file"},"_meta":{"trace":"keep"}}});
+        if let Some(authorization) = authorization {
+            request["params"]["_meta"]["authorization"] = authorization;
+        }
+        let response = exchange_mcp(proxy, request).await?;
+        assert!(response.get("result").is_some());
+        let captured = captured.lock().await;
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].caller_auth_header.as_deref(), expected);
+        let forwarded = tokio::fs::read_to_string(&child_log).await?;
+        let forwarded: Value = serde_json::from_str(forwarded.trim())?;
+        assert!(forwarded.pointer("/params/_meta/authorization").is_none());
+        assert_eq!(forwarded["params"]["_meta"]["trace"], "keep");
+        let audit = tokio::fs::read_to_string(&path).await?;
+        assert!(!audit.contains("request-test-token"));
+        assert!(!audit.contains("fallback-test-token"));
+        assert!(!audit.contains("caller_auth_header"));
+        verify_audit_log(&path).await?;
+    }
+    let directory = tempfile::tempdir()?;
+    #[cfg(windows)]
+    let command = {
+        let system_root = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
+        let script = directory.path().join("two-calls.cmd");
+        tokio::fs::write(&script, "@echo off\r\nset /p line=\r\necho {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\r\nset /p line=\r\necho {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\r\n").await?;
+        let mut command = Command::new(Path::new(&system_root).join("System32").join("cmd.exe"));
+        command.args(["/d", "/q", "/c"]).arg(script);
+        command
+    };
+    #[cfg(unix)]
+    let command = {
+        let mut command = Command::new("sh");
+        command.args(["-c", r#"IFS= read -r line; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'; IFS= read -r line; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}'"#]);
+        command
+    };
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let proxy = deadbolt_mcp::McpStdioProxy::new(
+        command,
+        std::iter::empty::<String>(),
+        Arc::new(TestSecretBroker),
+        Arc::new(AuthEchoEvaluator(captured.clone())),
+        Arc::new(JsonlHashChainSink::open(directory.path().join("audit.jsonl")).await?),
+    );
+    let (input, mut writer) = tokio::io::duplex(8192);
+    let (output, proxy_output) = tokio::io::duplex(8192);
+    let mut reader = BufReader::new(output);
+    let task = tokio::spawn(proxy.run_with_io(input, proxy_output));
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"data/file"},"_meta":{"authorization":"Bearer request-test-token"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"data/file"}}}),
+    ] {
+        writer.write_all(format!("{request}\n").as_bytes()).await?;
+        let mut line = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            reader.read_line(&mut line),
+        )
+        .await??;
+        assert!(
+            serde_json::from_str::<Value>(&line)?
+                .get("result")
+                .is_some()
+        );
+    }
+    drop(writer);
+    task.await??;
+    let captured = captured.lock().await;
+    assert_eq!(captured.len(), 2);
+    assert_eq!(
+        captured[0].caller_auth_header.as_deref(),
+        Some("Bearer request-test-token")
+    );
+    assert_eq!(
+        captured[1].caller_auth_header.as_deref(),
+        fallback.as_deref()
+    );
+    drop(captured);
+    let directory = tempfile::tempdir()?;
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let proxy = deadbolt_mcp::McpStdioProxy::new(
+        responding_child(&directory.path().join("child.log")).await?,
+        std::iter::empty::<String>(),
+        Arc::new(TestSecretBroker),
+        Arc::new(AuthEchoEvaluator(captured.clone())),
+        Arc::new(JsonlHashChainSink::open(directory.path().join("audit.jsonl")).await?),
+    );
+    let response = exchange_mcp(proxy, json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{},"_meta":{"authorization":7}}})).await?;
+    assert_eq!(response["error"]["code"], -32602);
+    assert!(captured.lock().await.is_empty());
+    Ok(())
+}
+
 #[derive(Default)]
 struct CapturingObserver(tokio::sync::Mutex<Vec<(String, u64, u64, EnforcementMode)>>);
 

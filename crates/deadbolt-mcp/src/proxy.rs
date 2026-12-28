@@ -192,6 +192,7 @@ struct RequestContext<'a> {
     session_id: &'a str,
     is_mutation: bool,
     circuit: Option<&'a CircuitObservation>,
+    caller_auth_header: Option<&'a str>,
 }
 
 struct PendingSchemaResponse {
@@ -538,6 +539,15 @@ impl McpStdioProxy {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        let caller_token = match std::env::var("DEADBOLT_MCP_CALLER_TOKEN") {
+            Ok(token) => Some(Zeroizing::new(token)),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(DeadboltError::McpProxy(
+                    "DEADBOLT_MCP_CALLER_TOKEN is not valid Unicode".to_owned(),
+                ));
+            }
+        };
         let _quota_session = self
             .quota
             .as_ref()
@@ -709,6 +719,33 @@ impl McpStdioProxy {
                 continue;
             }
 
+            let original_params = SensitiveValue(request.params.clone());
+            let caller_auth_header = if request.method == "tools/call" {
+                let value = request
+                    .params
+                    .get_mut("_meta")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|meta| meta.remove("authorization"));
+                match value {
+                    Some(Value::String(value)) => Some(Zeroizing::new(value)),
+                    Some(_) => {
+                        self.write_error(
+                            &output,
+                            response_id(&request),
+                            -32602,
+                            "tools/call _meta.authorization must be a string",
+                            None,
+                        )
+                        .await?;
+                        continue;
+                    }
+                    None => caller_token
+                        .as_ref()
+                        .map(|value| Zeroizing::new(value.to_string())),
+                }
+            } else {
+                None
+            };
             let token_value = request
                 .params
                 .pointer("/_meta/deadbolt_session_token")
@@ -732,8 +769,6 @@ impl McpStdioProxy {
                 .await?;
                 continue;
             }
-
-            let original_params = SensitiveValue(request.params.clone());
             if let Some(signer) = &self.node_signer {
                 self.active_lineage = None;
                 let token = match token_value {
@@ -952,6 +987,7 @@ impl McpStdioProxy {
                         session_id: &session_id,
                         is_mutation,
                         circuit: circuit.as_ref(),
+                        caller_auth_header: caller_auth_header.as_deref().map(String::as_str),
                     },
                 )
                 .await?;
@@ -1074,6 +1110,13 @@ impl McpStdioProxy {
                     self.request_mutator
                         .mutate_mcp_call(&mut request.params, &decision_meta)
                         .await?;
+                    if let Some(meta) = request
+                        .params
+                        .get_mut("_meta")
+                        .and_then(Value::as_object_mut)
+                    {
+                        meta.remove("authorization");
+                    }
                     let arguments = request.params.get("arguments").ok_or_else(|| {
                         DeadboltError::McpProtocol(
                             "mutated tools/call is missing arguments".to_owned(),
@@ -1564,6 +1607,7 @@ impl McpStdioProxy {
                 );
                 attach_risk_signals(&mut intent, risk_signals);
                 intent.tool_name = Some(params.name);
+                intent.caller_auth_header = context.caller_auth_header.map(str::to_owned);
                 intent.verified_session_id = Some(context.session_id.to_owned());
                 intent.is_mutation = Some(context.is_mutation);
                 intent.circuit_observation = context.circuit.cloned();
@@ -1790,7 +1834,7 @@ impl McpStdioProxy {
         reason: Option<&str>,
     ) -> AuditEntry {
         let launch = self.launch_resolution.as_ref();
-        AuditEntry {
+        let mut entry = AuditEntry {
             timestamp: intent.timestamp,
             request_id: intent.request_id,
             actor: intent.actor.clone(),
@@ -1833,7 +1877,9 @@ impl McpStdioProxy {
             window_mutation_count: None,
             cumulative_session_bytes: None,
             cooldown_active: None,
-        }
+        };
+        entry.redact_caller_auth(intent.caller_auth_header.as_deref());
+        entry
     }
 
     fn attach_launch_resolution(&self, intent: &mut CanonicalIntent) {
@@ -2575,6 +2621,7 @@ fn intent_for_request(
         resource: resource.to_owned(),
         parameters,
         raw_context_hash: mcp_raw_context_hash(raw_request),
+        caller_auth_header: None,
         risk_signals: None,
         risk_signal_status: None,
         risk_signal_key_id: None,

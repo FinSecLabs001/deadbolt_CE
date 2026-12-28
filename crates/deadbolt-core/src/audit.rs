@@ -100,6 +100,91 @@ pub struct AuditEntry {
     pub cooldown_active: Option<bool>,
 }
 
+impl AuditEntry {
+    /// Remove the caller credential if it is echoed into an audit field by policy or input.
+    pub fn redact_caller_auth(&mut self, header: Option<&str>) {
+        let Some(header) = header.filter(|value| !value.is_empty()) else {
+            return;
+        };
+        let token = header
+            .split_once(' ')
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, token)| token.trim_start_matches(' '))
+            .filter(|token| !token.is_empty());
+        let redact = |value: &mut String| {
+            *value = value.replace(header, "[REDACTED]");
+            if let Some(token) = token {
+                *value = value.replace(token, "[REDACTED]");
+            }
+        };
+        for value in [
+            &mut self.actor,
+            &mut self.protocol,
+            &mut self.action,
+            &mut self.resource,
+            &mut self.decision,
+        ] {
+            redact(value);
+        }
+        for value in [
+            &mut self.tool_name,
+            &mut self.rule_id,
+            &mut self.schema_version,
+            &mut self.reason,
+            &mut self.raw_context_hash,
+            &mut self.risk_signal_status,
+            &mut self.risk_signal_key_id,
+            &mut self.risk_signal_digest,
+            &mut self.child_target_path,
+            &mut self.child_target_sha256,
+            &mut self.child_lockfile_path,
+            &mut self.child_lockfile_sha256,
+            &mut self.child_resolution_status,
+            &mut self.child_executable,
+            &mut self.node_id,
+            &mut self.node_prev_hash,
+            &mut self.agent_id,
+            &mut self.prev_session_hash,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            redact(value);
+        }
+        fn redact_json(value: &mut serde_json::Value, redact: &impl Fn(&mut String)) {
+            match value {
+                serde_json::Value::String(value) => redact(value),
+                serde_json::Value::Array(values) => {
+                    for value in values {
+                        redact_json(value, redact);
+                    }
+                }
+                serde_json::Value::Object(values) => {
+                    for (mut key, mut value) in std::mem::take(values) {
+                        redact(&mut key);
+                        redact_json(&mut value, redact);
+                        values.insert(key, value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(value) = &mut self.shadow_telemetry {
+            redact_json(value, &redact);
+        }
+        if let Some(values) = &mut self.quarantined_tools {
+            for value in values {
+                redact_json(value, &redact);
+            }
+        }
+        if let Some(values) = &mut self.redacted_categories {
+            for value in values {
+                redact(value);
+            }
+        }
+    }
+}
+
 fn deserialize_telemetry<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -976,6 +1061,25 @@ mod tests {
             cumulative_session_bytes: None,
             cooldown_active: None,
         }
+    }
+
+    #[tokio::test]
+    async fn caller_credential_is_redacted_before_jsonl_persistence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let path = directory.path().join("audit.jsonl");
+        let sink = JsonlHashChainSink::open(&path).await?;
+        let mut event = entry("test");
+        event.rule_id = Some("caller-token".to_owned());
+        event.reason = Some("Bearer caller-token".to_owned());
+        event.shadow_telemetry = Some(serde_json::json!({"caller-token": "caller-token"}));
+        event.redact_caller_auth(Some("Bearer   caller-token"));
+        sink.record(event).await?;
+        let contents = tokio::fs::read_to_string(&path).await?;
+        assert!(!contents.contains("caller-token"));
+        assert!(!contents.contains("caller_auth_header"));
+        verify_audit_log(path).await?;
+        Ok(())
     }
 
     fn lineage_entry(node: &str, session_id: Uuid, seq: u64, previous: &str) -> AuditEntry {

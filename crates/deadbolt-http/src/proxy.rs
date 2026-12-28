@@ -22,8 +22,8 @@ use deadbolt_core::{
 };
 use hyper::body::Bytes;
 use hyper::header::{
-    CONNECTION, CONTENT_LENGTH, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE, TRAILER,
-    TRANSFER_ENCODING, UPGRADE,
+    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE,
+    TRAILER, TRANSFER_ENCODING, UPGRADE,
 };
 use reqwest::{Client, Url, redirect::Policy};
 use secrecy::ExposeSecret;
@@ -391,6 +391,27 @@ async fn proxy_request(
         })?;
     }
     let (mut parts, body) = request.into_parts();
+    let mut authorization = parts.headers.get_all(AUTHORIZATION).iter();
+    let caller_auth_header = match authorization.next() {
+        Some(header) => Some(
+            header
+                .to_str()
+                .map_err(|_| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": "invalid_authorization"}),
+                    )
+                })?
+                .to_owned(),
+        ),
+        None => None,
+    };
+    if authorization.next().is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({"error": "multiple_authorization_headers"}),
+        ));
+    }
     let request_id = Uuid::new_v4();
     let body = match to_bytes(body, state.config.max_body_bytes).await {
         Ok(body) => body,
@@ -493,6 +514,7 @@ async fn proxy_request(
         resource: uri.path().to_owned(),
         parameters,
         raw_context_hash: body_hash,
+        caller_auth_header,
         risk_signals: None,
         risk_signal_status: None,
         risk_signal_key_id: None,
@@ -1246,7 +1268,7 @@ async fn record_audit_entry(
     context: AuditRequestContext<'_>,
     session: Option<&mut LineageSession>,
 ) -> Result<(), (StatusCode, Value)> {
-    let entry = AuditEntry {
+    let mut entry = AuditEntry {
         timestamp: intent.timestamp,
         request_id: intent.request_id,
         actor: intent.actor.clone(),
@@ -1294,6 +1316,7 @@ async fn record_audit_entry(
         cumulative_session_bytes: None,
         cooldown_active: None,
     };
+    entry.redact_caller_auth(intent.caller_auth_header.as_deref());
     let result = match (state.node_signer.as_ref(), session) {
         (Some(signer), Some(session)) => {
             signer

@@ -57,6 +57,107 @@ impl PolicyEvaluator for CapturingEvaluator {
     }
 }
 
+struct AuthEchoEvaluator(Arc<tokio::sync::Mutex<Vec<CanonicalIntent>>>);
+
+#[async_trait]
+impl PolicyEvaluator for AuthEchoEvaluator {
+    async fn evaluate(&self, intent: &CanonicalIntent) -> Result<PolicyDecision, DeadboltError> {
+        self.0.lock().await.push(intent.clone());
+        Ok(PolicyDecision::Allow {
+            rule_id: intent
+                .caller_auth_header
+                .as_deref()
+                .and_then(|header| header.strip_prefix("Bearer "))
+                .unwrap_or("test")
+                .to_owned(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn caller_authorization_reaches_policy_but_not_upstream_or_audit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let address: SocketAddr = "127.0.0.1:0".parse()?;
+    let listener = TcpListener::bind(address).await?;
+    let upstream_address = listener.local_addr()?;
+    let upstream = UpstreamState {
+        requests: Arc::new(AtomicUsize::new(0)),
+        expected_authorization: HeaderValue::from_static("Bearer upstream-secret"),
+    };
+    let requests = upstream.requests.clone();
+    let (shutdown, signal) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new()
+                .fallback(any(mock_upstream))
+                .with_state(upstream),
+        )
+        .with_graceful_shutdown(async {
+            let _ = signal.await;
+        })
+        .await
+    });
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("audit.jsonl");
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let proxy = HttpReverseProxy::new(
+        HttpProxyConfig {
+            upstream_url: Url::parse(&format!("http://{upstream_address}"))?,
+            bind_address: address,
+            max_body_bytes: 4096,
+            allowed_private_hosts: vec!["127.0.0.1".to_owned()],
+            upstream_secret_header: SecretHeaderMapping::new("token", "authorization", "Bearer ")?,
+        },
+        Arc::new(AuthEchoEvaluator(captured.clone())),
+        Arc::new(JsonlHashChainSink::open(&path).await?),
+        Arc::new(TestSecretBroker {
+            expected_name: "token".to_owned(),
+            token: "upstream-secret".to_owned(),
+        }),
+    )?;
+    for authorization in [Some("Bearer caller-test-token"), None] {
+        let mut builder = Request::builder().uri("/resource");
+        if let Some(value) = authorization {
+            builder = builder.header("authorization", value);
+        }
+        let response = proxy.router().oneshot(builder.body(Body::empty())?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let duplicate = Request::builder()
+        .uri("/resource")
+        .header("authorization", "Bearer first")
+        .header("authorization", "Bearer second")
+        .body(Body::empty())?;
+    assert_eq!(
+        proxy.router().oneshot(duplicate).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let invalid = Request::builder()
+        .uri("/resource")
+        .header("authorization", HeaderValue::from_bytes(&[0xff])?)
+        .body(Body::empty())?;
+    assert_eq!(
+        proxy.router().oneshot(invalid).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let captured = captured.lock().await;
+    assert_eq!(captured.len(), 2);
+    assert_eq!(
+        captured[0].caller_auth_header.as_deref(),
+        Some("Bearer caller-test-token")
+    );
+    assert_eq!(captured[1].caller_auth_header, None);
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    let audit = tokio::fs::read_to_string(&path).await?;
+    assert!(!audit.contains("caller-test-token"));
+    assert!(!audit.contains("caller_auth_header"));
+    verify_audit_log(&path).await?;
+    let _ = shutdown.send(());
+    task.await??;
+    Ok(())
+}
+
 #[derive(Default)]
 struct CapturingObserver(tokio::sync::Mutex<Vec<(String, u64, u64, EnforcementMode)>>);
 

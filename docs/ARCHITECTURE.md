@@ -168,6 +168,31 @@ not invoke the hook. A return value of `true` requests a
 closed. The hook must synchronize its own shared state and must not treat the
 fallback key as a verified principal.
 
+## Caller authentication metadata
+
+`CanonicalIntent.caller_auth_header` is optional, unverified caller-supplied
+metadata for policy evaluators; it is not an authenticated identity. HTTP
+captures a single incoming `Authorization` header before request sanitization;
+multiple or non-UTF-8 values are rejected. The existing upstream credential
+mapping or request mutator controls whether the caller's HTTP header is replaced
+or removed; a mapping to a different header does not itself strip it.
+
+For MCP `tools/call`, `params._meta.authorization` is request-scoped and takes
+precedence over the optional `DEADBOLT_MCP_CALLER_TOKEN` environment variable
+read at proxy startup. Supply the complete value expected by the evaluator,
+including `Bearer ` if appropriate. Non-string request values are rejected.
+The metadata is removed before forwarding, including after request mutation.
+It is separate from signed Deadbolt session handoff tokens; it is not retained
+from one call to the next or automatically inherited by the MCP child.
+
+`CanonicalIntent` serializes this field when present, so evaluators and other
+consumers must treat serialized intents and debug output as sensitive. The CE
+Rego input does not include it. Audit entries do not contain the field and the
+proxy redacts the captured header and bearer value if echoed into decision
+audit fields. Other independently supplied secrets and custom audit sinks
+remain the operator's responsibility. When absent, the field is omitted and
+legacy intent JSON and hashes remain unchanged; Rust struct literals must set it.
+
 ## MCP tools/list metadata hygiene
 
 The MCP proxy sanitizes every advertised `tools/list` description and

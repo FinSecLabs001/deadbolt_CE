@@ -234,6 +234,7 @@ mod tests {
             resource: resource.to_owned(),
             parameters: Value::Null,
             raw_context_hash: String::new(),
+            caller_auth_header: None,
             risk_signals: None,
             risk_signal_status: None,
             risk_signal_key_id: None,
