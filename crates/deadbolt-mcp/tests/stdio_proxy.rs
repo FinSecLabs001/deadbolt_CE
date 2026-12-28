@@ -102,7 +102,7 @@ async fn caller_authorization_is_request_scoped_and_not_forwarded_or_audited()
             Arc::new(AuthEchoEvaluator(captured.clone())),
             Arc::new(JsonlHashChainSink::open(&path).await?),
         );
-        let mut request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"data/file"},"_meta":{"trace":"keep"}}});
+        let mut request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"data/file","user":{"sub":"spoofed"},"trusted_user_claims":{"sub":"spoofed"}},"_meta":{"trace":"keep","trusted_user_claims":{"sub":"spoofed"}}}});
         if let Some(authorization) = authorization {
             request["params"]["_meta"]["authorization"] = authorization;
         }
@@ -111,6 +111,11 @@ async fn caller_authorization_is_request_scoped_and_not_forwarded_or_audited()
         let captured = captured.lock().await;
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].caller_auth_header.as_deref(), expected);
+        assert_eq!(captured[0].trusted_user_claims, None);
+        assert_eq!(
+            captured[0].parameters["trusted_user_claims"]["sub"],
+            "spoofed"
+        );
         let forwarded = tokio::fs::read_to_string(&child_log).await?;
         let forwarded: Value = serde_json::from_str(forwarded.trim())?;
         assert!(forwarded.pointer("/params/_meta/authorization").is_none());

@@ -193,6 +193,24 @@ audit fields. Other independently supplied secrets and custom audit sinks
 remain the operator's responsibility. When absent, the field is omitted and
 legacy intent JSON and hashes remain unchanged; Rust struct literals must set it.
 
+## Trusted user claims
+
+`CanonicalIntent.trusted_user_claims` is an optional channel for claims supplied
+by trusted integration code after verifying an OIDC/JWT identity. CE's HTTP and
+MCP proxies initialize it to `None` and never populate it from client requests,
+tool arguments, or caller authentication metadata. The public field and serde
+deserialization do not verify claims: integrations must not deserialize
+untrusted JSON as a trusted intent, and must assign claims only after verification.
+
+When present, the complete claims value is available to Rego as top-level
+`input.user`; untrusted tool arguments remain under `input.parameters` and
+cannot override it. When absent, `input.user` is omitted, as is the intent
+field, preserving legacy serialized JSON and hashes. Claims are not copied to
+`AuditEntry` or shadow telemetry. Serialized intents and debug output can
+contain claims and must be treated as sensitive; custom policy outputs and
+audit integrations must independently sanitize any claims they record.
+Rust struct literals must initialize this field.
+
 ## MCP tools/list metadata hygiene
 
 The MCP proxy sanitizes every advertised `tools/list` description and

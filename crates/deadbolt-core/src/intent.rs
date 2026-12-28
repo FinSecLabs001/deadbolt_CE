@@ -20,6 +20,10 @@ pub struct CanonicalIntent {
     pub raw_context_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_auth_header: Option<String>,
+    /// Claims supplied only by trusted code after authentication and verification.
+    /// Deserialization does not verify claims; do not deserialize untrusted intents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_user_claims: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk_signals: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,6 +200,7 @@ mod tests {
             parameters,
             raw_context_hash: String::new(),
             caller_auth_header: None,
+            trusted_user_claims: None,
             risk_signals: None,
             risk_signal_status: None,
             risk_signal_key_id: None,
@@ -218,6 +223,7 @@ mod tests {
         let legacy = r#"{"request_id":"00000000-0000-0000-0000-000000000000","timestamp":"2020-01-02T03:04:05Z","actor":"test-actor","protocol":"test","action":"read","resource":"data","parameters":null,"raw_context_hash":""}"#;
         let parsed: CanonicalIntent = serde_json::from_str(legacy)?;
         assert_eq!(parsed.caller_auth_header, None);
+        assert_eq!(parsed.trusted_user_claims, None);
         assert_eq!(parsed.verified_session_id, None);
         assert_eq!(parsed.is_mutation, None);
         let serialized = serde_json::to_string(&parsed)?;
@@ -226,6 +232,16 @@ mod tests {
             Sha256::digest(serialized.as_bytes()),
             Sha256::digest(legacy.as_bytes())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn trusted_user_claims_round_trip_when_present() -> Result<(), Box<dyn std::error::Error>> {
+        let mut original = intent("data", Value::Null);
+        original.trusted_user_claims = Some(json!({"sub": "verified-user"}));
+        let value = serde_json::to_value(&original)?;
+        assert_eq!(value["trusted_user_claims"]["sub"], "verified-user");
+        assert_eq!(serde_json::from_value::<CanonicalIntent>(value)?, original);
         Ok(())
     }
 

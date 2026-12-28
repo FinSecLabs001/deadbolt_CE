@@ -515,6 +515,7 @@ async fn proxy_request(
         parameters,
         raw_context_hash: body_hash,
         caller_auth_header,
+        trusted_user_claims: None,
         risk_signals: None,
         risk_signal_status: None,
         risk_signal_key_id: None,

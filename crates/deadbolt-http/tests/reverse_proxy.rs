@@ -117,11 +117,18 @@ async fn caller_authorization_reaches_policy_but_not_upstream_or_audit()
         }),
     )?;
     for authorization in [Some("Bearer caller-test-token"), None] {
-        let mut builder = Request::builder().uri("/resource");
+        let mut builder = Request::builder()
+            .uri("/resource")
+            .header("x-trusted-user-claims", r#"{"sub":"spoofed"}"#);
         if let Some(value) = authorization {
             builder = builder.header("authorization", value);
         }
-        let response = proxy.router().oneshot(builder.body(Body::empty())?).await?;
+        let response = proxy
+            .router()
+            .oneshot(builder.body(Body::from(
+                r#"{"user":{"sub":"spoofed"},"trusted_user_claims":{"sub":"spoofed"}}"#,
+            ))?)
+            .await?;
         assert_eq!(response.status(), StatusCode::OK);
     }
     let duplicate = Request::builder()
@@ -148,6 +155,10 @@ async fn caller_authorization_reaches_policy_but_not_upstream_or_audit()
         Some("Bearer caller-test-token")
     );
     assert_eq!(captured[1].caller_auth_header, None);
+    for intent in captured.iter() {
+        assert_eq!(intent.trusted_user_claims, None);
+        assert_eq!(intent.parameters["trusted_user_claims"]["sub"], "spoofed");
+    }
     assert_eq!(requests.load(Ordering::SeqCst), 2);
     let audit = tokio::fs::read_to_string(&path).await?;
     assert!(!audit.contains("caller-test-token"));

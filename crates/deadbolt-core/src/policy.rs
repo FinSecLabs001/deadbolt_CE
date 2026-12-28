@@ -130,7 +130,7 @@ impl PolicyEvaluator for RegoEvaluator {
             return Ok((decision, metadata));
         }
 
-        engine.set_input(regorus::Value::from(json!({
+        let mut input = json!({
             "request_id": intent.request_id.to_string(),
             "timestamp": intent.timestamp.to_rfc3339(),
             "actor": intent.actor,
@@ -145,7 +145,11 @@ impl PolicyEvaluator for RegoEvaluator {
             "verified_session_id": intent.verified_session_id,
             "is_mutation": intent.is_mutation,
             "circuit_observation": intent.circuit_observation,
-        })));
+        });
+        if let Some(claims) = &intent.trusted_user_claims {
+            input["user"] = claims.clone();
+        }
+        engine.set_input(regorus::Value::from(input));
 
         let decision = match engine.eval_query("data.deadbolt.authz.allow".to_owned(), false) {
             Err(error) => self.deny(
@@ -235,6 +239,7 @@ mod tests {
             parameters: Value::Null,
             raw_context_hash: String::new(),
             caller_auth_header: None,
+            trusted_user_claims: None,
             risk_signals: None,
             risk_signal_status: None,
             risk_signal_key_id: None,
@@ -259,6 +264,68 @@ mod tests {
             Ok(PolicyDecision::ShadowDeny { rule_id, .. }) => rule_id,
             Err(_) => "<evaluation returned Err>",
         }
+    }
+
+    #[tokio::test]
+    async fn rego_uses_only_trusted_user_claims() {
+        let evaluator = RegoEvaluator::new(
+            r#"package deadbolt.authz
+                default allow := false
+                allow if {
+                    input.user.sub == "verified-user"
+                    input.user.roles == ["reader", "admin"]
+                    input.user.groups == ["engineering", "security"]
+                    input.user.tenant_id == "verified-tenant"
+                    input.parameters.user.sub == "attacker"
+                    input.parameters.trusted_user_claims.sub == "attacker"
+                }"#,
+            EnforcementMode::Enforce,
+        );
+        let mut request = intent("read", "data");
+        request.parameters = serde_json::json!({
+            "user": {"sub": "attacker", "roles": ["admin"], "tenant_id": "attacker-tenant"},
+            "trusted_user_claims": {"sub": "attacker"}
+        });
+        request.trusted_user_claims = Some(serde_json::json!({
+            "sub": "verified-user",
+            "roles": ["reader", "admin"],
+            "groups": ["engineering", "security"],
+            "tenant_id": "verified-tenant"
+        }));
+        assert!(matches!(
+            evaluator.evaluate(&request).await,
+            Ok(PolicyDecision::Allow { .. })
+        ));
+
+        request.trusted_user_claims = None;
+        assert!(matches!(
+            evaluator.evaluate(&request).await,
+            Ok(PolicyDecision::Deny { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn rego_omits_user_without_trusted_claims() {
+        let evaluator = RegoEvaluator::new(
+            r#"package deadbolt.authz
+                default allow := false
+                allow if {
+                    not "user" in object.keys(input)
+                    input.parameters.user.sub == "attacker"
+                    input.parameters.arguments.user.sub == "attacker"
+                    input.action == "read"
+                }"#,
+            EnforcementMode::Enforce,
+        );
+        let mut request = intent("read", "data");
+        request.parameters = serde_json::json!({
+            "user": {"sub": "attacker"},
+            "arguments": {"user": {"sub": "attacker"}}
+        });
+        assert!(matches!(
+            evaluator.evaluate(&request).await,
+            Ok(PolicyDecision::Allow { .. })
+        ));
     }
 
     #[tokio::test]

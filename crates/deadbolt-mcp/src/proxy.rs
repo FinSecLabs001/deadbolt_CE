@@ -2622,6 +2622,7 @@ fn intent_for_request(
         parameters,
         raw_context_hash: mcp_raw_context_hash(raw_request),
         caller_auth_header: None,
+        trusted_user_claims: None,
         risk_signals: None,
         risk_signal_status: None,
         risk_signal_key_id: None,
@@ -3058,7 +3059,7 @@ fn collect_files(root: &Path, directory: &Path, files: &mut Vec<(PathBuf, PathBu
 mod tests {
     use super::{
         McpStdioProxy, SchemaState, ToolSchemaPinOutcome, ToolSchemaVerifier,
-        consume_probe_response, inspect_tool_schemas, resolve_child_command,
+        consume_probe_response, inspect_tool_schemas, intent_for_request, resolve_child_command,
         resolve_child_directory, resource_from_tool_arguments, tool_action,
     };
     use deadbolt_core::{
@@ -3069,6 +3070,33 @@ mod tests {
     use serde_json::json;
     use std::{collections::HashMap, path::Path, sync::Arc};
     use tokio::{process::Command, sync::Mutex};
+
+    #[tokio::test]
+    async fn audit_entry_excludes_trusted_user_claims() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let sink = Arc::new(JsonlHashChainSink::open(directory.path().join("audit")).await?);
+        let proxy = McpStdioProxy::new(
+            Command::new("unused"),
+            std::iter::empty::<String>(),
+            Arc::new(EnvSecretBroker::new(["DEADBOLT_"])?),
+            Arc::new(RegoEvaluator::new("", EnforcementMode::Shadow)),
+            sink,
+        );
+        let mut intent = intent_for_request(
+            uuid::Uuid::nil(),
+            "read",
+            "data",
+            json!({"path": "data"}),
+            b"request",
+        );
+        intent.trusted_user_claims = Some(json!({"sub": "private-claim"}));
+        let entry = proxy.audit_entry(&intent, "allow", Some("test"), None);
+        let serialized = serde_json::to_string(&entry)?;
+        assert!(entry.shadow_telemetry.is_some());
+        assert!(!serialized.contains("trusted_user_claims"));
+        assert!(!serialized.contains("private-claim"));
+        Ok(())
+    }
 
     #[test]
     fn consumes_late_probe_responses_after_receiver_timeout() {
