@@ -1,4 +1,4 @@
-# Deadbolt
+# Deadbolt Community Edition
 
 Copyright © 2026 FinSec Labs Ltd. Licensed under the Apache License, Version 2.0.
 
