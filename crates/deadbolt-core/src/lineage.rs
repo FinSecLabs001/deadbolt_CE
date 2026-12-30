@@ -25,12 +25,17 @@ pub struct NodeSigner {
 pub struct LineageSession {
     pub session_id: Uuid,
     pub agent_id: String,
+    source_node_id: String,
     sequence: u64,
     hash: String,
     pinned_tool_schemas: BTreeMap<String, String>,
 }
 
 impl LineageSession {
+    pub fn source_node_id(&self) -> &str {
+        &self.source_node_id
+    }
+
     /// Pin a tool's schema digest, rejecting any change to an existing pin.
     pub fn pin_tool_schema(&mut self, tool_name: &str, digest: &str) -> Result<(), DeadboltError> {
         if tool_name.trim().is_empty()
@@ -141,6 +146,7 @@ impl NodeSigner {
             let mut session = LineageSession {
                 session_id: token.session_id,
                 agent_id: token.agent_id,
+                source_node_id: token.source_node_id,
                 sequence: token.last_session_seq,
                 hash: token.last_event_hash,
                 pinned_tool_schemas: token.pinned_tool_schemas,
@@ -157,6 +163,7 @@ impl NodeSigner {
             let mut session = LineageSession {
                 session_id: Uuid::now_v7(),
                 agent_id: Uuid::now_v7().to_string(),
+                source_node_id: self.node_id.clone(),
                 sequence: 0,
                 hash: INITIAL_HASH.to_owned(),
                 pinned_tool_schemas: BTreeMap::new(),

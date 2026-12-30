@@ -877,11 +877,12 @@ async fn proxy_blocks_private_targets_and_limits_distinct_http_sessions()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let quota = QuotaManager::open(directory.path().join("usage.json"), QuotaMode::Community)?;
+    let audit_path = directory.path().join("audit.jsonl");
     let policy = Arc::new(RegoEvaluator::new(
         include_str!("../../../policies/default.rego"),
         EnforcementMode::Enforce,
     ));
-    let audit = Arc::new(JsonlHashChainSink::open(directory.path().join("audit.jsonl")).await?);
+    let audit = Arc::new(JsonlHashChainSink::open(&audit_path).await?);
     let broker = Arc::new(TestSecretBroker {
         expected_name: "token".to_owned(),
         token: "secret".to_owned(),
@@ -945,6 +946,8 @@ async fn proxy_blocks_private_targets_and_limits_distinct_http_sessions()
                 )
                 .await?;
             assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+            assert!(std::str::from_utf8(&body)?.contains("https://app.dboltsec.tech"));
             let response = router
                 .oneshot(
                     Request::builder()
@@ -956,6 +959,120 @@ async fn proxy_blocks_private_targets_and_limits_distinct_http_sessions()
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         }
     }
+    let audit_text = tokio::fs::read_to_string(&audit_path).await?;
+    assert!(audit_text.contains("quota_exceeded"));
+    assert!(audit_text.contains("https://app.dboltsec.tech"));
+    verify_audit_log(&audit_path).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_proxy_denies_sixth_node_and_audits_the_denial()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let quota = QuotaManager::open(
+        directory.path().join("ce_usage_state.json"),
+        QuotaMode::Community,
+    )?;
+    for node in ["node-a", "node-b", "node-c", "node-d"] {
+        quota.record_tool_call_for("node-local", Some(node))?;
+    }
+    let signer = Arc::new(NodeSigner::new(
+        "node-six".to_owned(),
+        SigningKey::from_bytes(&[61; 32]),
+        HashMap::new(),
+        quota.state_path(),
+        directory.path().join("nonces.json"),
+    )?);
+    let audit_path = directory.path().join("audit.jsonl");
+    let proxy = HttpReverseProxy::new(
+        HttpProxyConfig {
+            upstream_url: Url::parse("http://127.0.0.1:1")?,
+            bind_address: "127.0.0.1:0".parse()?,
+            max_body_bytes: 4096,
+            allowed_private_hosts: vec!["127.0.0.1".to_owned()],
+            upstream_secret_header: SecretHeaderMapping::new("token", "authorization", "Bearer ")?,
+        },
+        Arc::new(RegoEvaluator::new(
+            include_str!("../../../policies/default.rego"),
+            EnforcementMode::Enforce,
+        )),
+        Arc::new(JsonlHashChainSink::open(&audit_path).await?),
+        Arc::new(TestSecretBroker {
+            expected_name: "token".to_owned(),
+            token: "secret".to_owned(),
+        }),
+    )?
+    .with_quota(quota)
+    .with_node_signer(signer);
+    let response = proxy
+        .router()
+        .oneshot(
+            Request::builder()
+                .uri("/safe")
+                .extension(ConnectInfo(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    1234,
+                )))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+    assert!(std::str::from_utf8(&body)?.contains("https://app.dboltsec.tech"));
+    let audit = tokio::fs::read_to_string(&audit_path).await?;
+    assert!(audit.contains("quota_exceeded"));
+    verify_audit_log(&audit_path).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_proxy_denies_tool_call_25001_and_audits_the_denial()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let quota = QuotaManager::open(
+        directory.path().join("ce_usage_state.json"),
+        QuotaMode::Community,
+    )?;
+    quota.record_tool_calls_for("local", None, 25_000)?;
+    let audit_path = directory.path().join("audit.jsonl");
+    let proxy = HttpReverseProxy::new(
+        HttpProxyConfig {
+            upstream_url: Url::parse("http://127.0.0.1:1")?,
+            bind_address: "127.0.0.1:0".parse()?,
+            max_body_bytes: 4096,
+            allowed_private_hosts: vec!["127.0.0.1".to_owned()],
+            upstream_secret_header: SecretHeaderMapping::new("token", "authorization", "Bearer ")?,
+        },
+        Arc::new(RegoEvaluator::new(
+            include_str!("../../../policies/default.rego"),
+            EnforcementMode::Enforce,
+        )),
+        Arc::new(JsonlHashChainSink::open(&audit_path).await?),
+        Arc::new(TestSecretBroker {
+            expected_name: "token".to_owned(),
+            token: "secret".to_owned(),
+        }),
+    )?
+    .with_quota(quota);
+    let response = proxy
+        .router()
+        .oneshot(
+            Request::builder()
+                .uri("/tool")
+                .extension(ConnectInfo(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    1234,
+                )))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+    assert!(std::str::from_utf8(&body)?.contains("https://app.dboltsec.tech"));
+    let audit = tokio::fs::read_to_string(&audit_path).await?;
+    assert!(audit.contains("quota_exceeded"));
+    verify_audit_log(&audit_path).await?;
     Ok(())
 }
 

@@ -2429,6 +2429,7 @@ async fn quota_blocks_fourth_mcp_session_before_spawning() -> Result<(), Box<dyn
     let _b = quota.start_session()?;
     let _c = quota.start_session()?;
     let log_path = directory.path().join("child.log");
+    let audit_path = directory.path().join("audit.jsonl");
     let proxy = deadbolt_mcp::McpStdioProxy::new(
         mock_child(&log_path).await?,
         std::iter::empty::<String>(),
@@ -2437,16 +2438,112 @@ async fn quota_blocks_fourth_mcp_session_before_spawning() -> Result<(), Box<dyn
             include_str!("../../../policies/default.rego"),
             EnforcementMode::Enforce,
         )),
-        Arc::new(JsonlHashChainSink::open(directory.path().join("audit.jsonl")).await?),
+        Arc::new(JsonlHashChainSink::open(&audit_path).await?),
     )
     .with_quota(quota);
-    assert!(matches!(
-        proxy
-            .run_with_io(tokio::io::empty(), tokio::io::sink())
-            .await,
-        Err(DeadboltError::QuotaExceeded(_))
-    ));
+    let result = proxy
+        .run_with_io(tokio::io::empty(), tokio::io::sink())
+        .await;
+    assert!(matches!(&result, Err(DeadboltError::QuotaExceeded(_))));
+    assert!(
+        result
+            .err()
+            .is_some_and(|error| error.to_string().contains("https://app.dboltsec.tech"))
+    );
     assert!(!log_path.exists());
+    let audit = tokio::fs::read_to_string(&audit_path).await?;
+    assert!(audit.contains("quota_exceeded"));
+    verify_audit_log(&audit_path).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_proxy_denies_sixth_node_and_audits_the_denial()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let quota = QuotaManager::open(
+        directory.path().join("ce_usage_state.json"),
+        QuotaMode::Community,
+    )?;
+    for node in ["node-a", "node-b", "node-c", "node-d"] {
+        quota.record_tool_call_for("node-local", Some(node))?;
+    }
+    let signer = Arc::new(NodeSigner::new(
+        "node-six".to_owned(),
+        SigningKey::from_bytes(&[62; 32]),
+        HashMap::new(),
+        quota.state_path(),
+        directory.path().join("nonces.json"),
+    )?);
+    let child_log = directory.path().join("child.log");
+    let audit_path = directory.path().join("audit.jsonl");
+    let proxy = deadbolt_mcp::McpStdioProxy::new(
+        mock_child(&child_log).await?,
+        std::iter::empty::<String>(),
+        Arc::new(TestSecretBroker),
+        Arc::new(RegoEvaluator::new(
+            include_str!("../../../policies/default.rego"),
+            EnforcementMode::Enforce,
+        )),
+        Arc::new(JsonlHashChainSink::open(&audit_path).await?),
+    )
+    .with_quota(quota)
+    .with_node_signer(signer);
+    let response = exchange_mcp(
+        proxy,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"data/file"}}}),
+    )
+    .await?;
+    assert_eq!(response["error"]["code"], -32001);
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("https://app.dboltsec.tech"))
+    );
+    assert!(!child_log.exists());
+    let audit = tokio::fs::read_to_string(&audit_path).await?;
+    assert!(audit.contains("quota_exceeded"));
+    verify_audit_log(&audit_path).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_proxy_denies_tool_call_25001_and_audits_the_denial()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let quota = QuotaManager::open(
+        directory.path().join("ce_usage_state.json"),
+        QuotaMode::Community,
+    )?;
+    quota.record_tool_calls_for("local", None, 25_000)?;
+    let child_log = directory.path().join("child.log");
+    let audit_path = directory.path().join("audit.jsonl");
+    let proxy = deadbolt_mcp::McpStdioProxy::new(
+        mock_child(&child_log).await?,
+        std::iter::empty::<String>(),
+        Arc::new(TestSecretBroker),
+        Arc::new(RegoEvaluator::new(
+            include_str!("../../../policies/default.rego"),
+            EnforcementMode::Enforce,
+        )),
+        Arc::new(JsonlHashChainSink::open(&audit_path).await?),
+    )
+    .with_quota(quota);
+    let response = exchange_mcp(
+        proxy,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"data/file"}}}),
+    )
+    .await?;
+    assert_eq!(response["error"]["code"], -32001);
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("https://app.dboltsec.tech"))
+    );
+    assert!(!child_log.exists());
+    let audit = tokio::fs::read_to_string(&audit_path).await?;
+    assert!(audit.contains("quota_exceeded"));
+    verify_audit_log(&audit_path).await?;
     Ok(())
 }
 

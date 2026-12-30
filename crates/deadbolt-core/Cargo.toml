@@ -11,6 +11,7 @@ ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
 jsonschema = { workspace = true }
+rand_core = { workspace = true }
 regorus = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
@@ -28,4 +29,3 @@ workspace = true
 
 [dev-dependencies]
 tempfile = "3"
-rand_core = { workspace = true }

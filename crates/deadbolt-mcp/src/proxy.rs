@@ -548,11 +548,36 @@ impl McpStdioProxy {
                 ));
             }
         };
-        let _quota_session = self
-            .quota
-            .as_ref()
-            .map(QuotaManager::start_session)
-            .transpose()?;
+        let _quota_session = if let Some(quota) = &self.quota {
+            match quota.start_session() {
+                Ok(session) => Some(session),
+                Err(error) => {
+                    let is_limit = matches!(&error, DeadboltError::QuotaExceeded(_));
+                    let intent = intent_for_request(
+                        Uuid::new_v4(),
+                        "quota",
+                        "mcp-session",
+                        Value::Null,
+                        b"",
+                    );
+                    self.base_audit_sink
+                        .record(self.audit_entry(
+                            &intent,
+                            "deny",
+                            Some(if is_limit {
+                                "quota_exceeded"
+                            } else {
+                                "quota_state_unavailable"
+                            }),
+                            Some(&error.to_string()),
+                        ))
+                        .await?;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         let current_dir = std::env::current_dir().map_err(|error| {
             DeadboltError::PathTraversalDenied(format!(
                 "could not obtain current directory: {error}"
@@ -1531,9 +1556,23 @@ impl McpStdioProxy {
             }
 
             Ok(McpOperation::ToolCall(params)) => {
-                if let Some(quota) = &self.quota
-                    && let Err(error) = quota.record_tool_call()
-                {
+                let quota_result = if let Some(quota) = &self.quota {
+                    let observed_node_id = if let Some(lineage) = &self.active_lineage {
+                        Some(lineage.lock().await.source_node_id().to_owned())
+                    } else {
+                        None
+                    };
+                    let local_node_id = self
+                        .node_signer
+                        .as_ref()
+                        .map_or("local", |signer| signer.node_id());
+                    quota
+                        .record_tool_call_for(local_node_id, observed_node_id.as_deref())
+                        .err()
+                } else {
+                    None
+                };
+                if let Some(error) = quota_result {
                     let rule_id = if matches!(error, DeadboltError::QuotaExceeded(_)) {
                         "quota_exceeded"
                     } else {

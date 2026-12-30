@@ -373,22 +373,62 @@ async fn proxy_request(
             )
         })?;
         let result = match session.as_ref() {
-            Some(session) => quota.record_http_session(Some(&key), session.session_id, verified),
-            None => quota.record_http_call(&key),
+            Some(session) => {
+                let local_node_id = state
+                    .node_signer
+                    .as_ref()
+                    .map_or("local", |signer| signer.node_id());
+                quota.record_http_session_for(
+                    Some(&key),
+                    session.session_id,
+                    verified,
+                    Some(local_node_id),
+                    Some(session.source_node_id()),
+                    verified.then_some(session.agent_id.as_str()),
+                )
+            }
+            None => quota.record_http_session_for(
+                Some(&key),
+                Uuid::new_v4(),
+                false,
+                Some("local"),
+                None,
+                None,
+            ),
         };
-        result.map_err(|error| {
+        if let Err(error) = result {
+            let quota_exceeded = matches!(&error, DeadboltError::QuotaExceeded(_));
+            let reason = if quota_exceeded {
+                error.to_string()
+            } else {
+                "quota_state_unavailable".to_owned()
+            };
+            if record_quota_denial(
+                state,
+                request.uri().path().to_owned(),
+                quota_exceeded,
+                reason,
+            )
+            .await
+            .is_err()
+            {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "audit_recording_failed"}),
+                ));
+            }
             tracing::warn!(%error, "HTTP quota check failed");
-            match error {
+            return Err(match error {
                 DeadboltError::QuotaExceeded(_) => (
                     StatusCode::TOO_MANY_REQUESTS,
-                    json!({"error": "quota_exceeded"}),
+                    json!({"error": error.to_string()}),
                 ),
                 _ => (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({"error": "quota_state_unavailable"}),
                 ),
-            }
-        })?;
+            });
+        }
     }
     let (mut parts, body) = request.into_parts();
     let mut authorization = parts.headers.get_all(AUTHORIZATION).iter();
@@ -1194,6 +1234,61 @@ fn restricted_ip(ip: IpAddr) -> bool {
                 || ip.is_unspecified()
         }
     }
+}
+
+async fn record_quota_denial(
+    state: &ProxyState,
+    resource: String,
+    quota_exceeded: bool,
+    reason: String,
+) -> Result<(), DeadboltError> {
+    let entry = AuditEntry {
+        timestamp: Utc::now(),
+        request_id: Uuid::new_v4(),
+        actor: "http-client".to_owned(),
+        protocol: "http".to_owned(),
+        tool_name: None,
+        action: "http_request.quota".to_owned(),
+        resource,
+        decision: "deny".to_owned(),
+        rule_id: Some(if quota_exceeded {
+            "quota_exceeded".to_owned()
+        } else {
+            "quota_state_unavailable".to_owned()
+        }),
+        schema_version: Some("0.1.0".to_owned()),
+        reason: Some(reason),
+        raw_context_hash: None,
+        risk_signal_status: None,
+        risk_signal_key_id: None,
+        risk_signal_digest: None,
+        child_target_path: None,
+        child_target_sha256: None,
+        child_lockfile_path: None,
+        child_lockfile_sha256: None,
+        child_resolution_status: None,
+        child_executable: None,
+        child_arg_count: None,
+        shadow_telemetry: None,
+        node_id: None,
+        node_seq_num: None,
+        node_prev_hash: None,
+        agent_id: None,
+        session_id: None,
+        session_seq: None,
+        prev_session_hash: None,
+        pid: None,
+        response_redactions_count: None,
+        redacted_categories: None,
+        injection_markers_stripped: None,
+        sanitized_tools_count: None,
+        quarantined_tools: None,
+        window_call_count: None,
+        window_mutation_count: None,
+        cumulative_session_bytes: None,
+        cooldown_active: None,
+    };
+    state.audit_sink.record(entry).await
 }
 
 async fn record_audit(

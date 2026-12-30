@@ -245,6 +245,38 @@ configuration, audit, quota, and optional signing state. The JSONL audit log is
 SHA-256 hash chained; optional Ed25519 node signing adds independently
 verifiable session/node attestations, not external full-log anchoring.
 
+## Community Edition quotas and local usage integrity
+
+The shared `deadbolt-core` quota manager enforces the CE limits in both proxy
+execution paths: at most 5 distinct node IDs, 3 concurrent active agents, and
+25,000 tool calls in the current UTC calendar month. The node limit counts the
+local `node_id` and source node IDs only after successful handoff-token
+verification against `trusted_node_public_keys`; unverified client-supplied
+IDs are not counted as node identities. MCP agent concurrency is reserved for
+the lifetime of its proxy session. HTTP identities remain active for the
+60-second idle window. The 25,001st tool call and any request that would exceed
+another cap is denied before forwarding, with an upgrade diagnostic for
+https://app.dboltsec.tech.
+
+Usage is stored at `~/.deadbolt/ce_usage_state.json` as an append-only sequence
+of full state records. Each record links to the preceding record and carries an
+HMAC-SHA-256 over deterministic serialized state. A separately HMAC-protected
+tail anchor in `ce_usage_state.anchor` detects valid-prefix truncation; the
+32-byte local key is stored in the sibling `ce_usage_state.key` file (mode
+`0600` on Unix). Missing, malformed, or modified state/key/anchor material
+fails closed. The state records a UTC high-water timestamp; a clock more than
+five seconds behind that value fails closed rather than rolling counters
+backward. Existing legacy `ce_usage.json` state is not silently discarded:
+startup refuses to reset it; no automatic migration is provided.
+Quota denials from both proxies are written to the canonical SHA-256
+hash-chained JSONL audit log.
+
+This local HMAC journal is tamper-evident when its key remains protected; it
+does not provide an independent external trust anchor against an attacker who
+can replace both local state and key material. Protect the local account and
+state directory accordingly. The audit JSONL chain is independently verifiable
+when retained, but is not a remote checkpoint service.
+
 ## Inbound response scanning
 
 The shared `deadbolt-core` `ResponseScanner` inspects MCP `tools/call`

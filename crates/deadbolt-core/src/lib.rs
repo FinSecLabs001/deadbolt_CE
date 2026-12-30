@@ -30,7 +30,10 @@ pub use policy::{EnforcementMode, PolicyDecision, PolicyEvaluator, RegoEvaluator
 pub use proxy::{
     HttpMutationContext, NoopRequestMutator, RequestMutator, ResponseContext, ResponseObserver,
 };
-pub use quota::{QuotaManager, QuotaMode, QuotaSession};
+pub use quota::{
+    MAX_CE_CONCURRENT_AGENTS, MAX_CE_MONTHLY_TOOL_CALLS, MAX_CE_NODES, QuotaManager, QuotaMode,
+    QuotaSession,
+};
 pub use response_scanner::{ResponsePolicyAction, ResponseScanResult, ResponseScanner};
 pub use risk_signals::{RiskSignalEnvelope, RiskSignalVerifier, VerifiedRiskSignals};
 pub use tool_hygiene::{
