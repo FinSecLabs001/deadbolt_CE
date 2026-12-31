@@ -26,7 +26,7 @@ jobs:
             suffix: ''
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
-            platform: linux-arm64
+            platform: linux-aarch64
             suffix: ''
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
@@ -65,14 +65,12 @@ jobs:
           REPOSITORY_NAME: ${{ github.event.repository.name }}
         run: |
           set -euo pipefail
-          VERSION="$GITHUB_REF_NAME"
-          if [[ ! "$VERSION" =~ ^v[A-Za-z0-9._+-]*$ || "$VERSION" == *..* || ${#VERSION} -gt 64 ]]; then
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[A-Za-z0-9._+-]+$ || "$GITHUB_REF_NAME" == *..* || ${#GITHUB_REF_NAME} -gt 64 ]]; then
             echo "Tag is not compatible with Console release registration" >&2
             exit 1
           fi
-          archive_version="${VERSION//_/__}"
-          archive_version="${archive_version//+/_p}"
-          edition=ce
+          VERSION="${GITHUB_REF_NAME#v}"
+          edition=community
           if [[ "${REPOSITORY_NAME,,}" == "deadbolt-enterprise" ]]; then
             edition=enterprise
           fi
@@ -107,7 +105,7 @@ jobs:
             cp "target/$TARGET/release/libdeadbolt_shim.so" package/
           fi
           cp LICENSE NOTICE package/
-          archive="deadbolt-${edition}-${archive_version}-${PLATFORM}"
+          archive="deadbolt-${edition}-${VERSION}-${PLATFORM}"
           if [[ "$PLATFORM" == windows-* ]]; then
             python .github/scripts/release_assets.py archive package "release-assets/${archive}.zip" "$SOURCE_DATE_EPOCH"
           else
@@ -221,16 +219,15 @@ jobs:
             echo "R2 endpoint must use HTTPS" >&2
             exit 1
           fi
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v[A-Za-z0-9._+-]*$ || "$GITHUB_REF_NAME" == *..* || ${#GITHUB_REF_NAME} -gt 64 ]]; then
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[A-Za-z0-9._+-]+$ || "$GITHUB_REF_NAME" == *..* || ${#GITHUB_REF_NAME} -gt 64 ]]; then
             echo "Tag is not compatible with Console release registration" >&2
             exit 1
           fi
-          archive_version="${GITHUB_REF_NAME//_/__}"
-          archive_version="${archive_version//+/_p}"
-          for platform in linux-x86_64 linux-arm64 windows-x86_64; do
+          version="${GITHUB_REF_NAME#v}"
+          for platform in linux-x86_64 linux-aarch64 windows-x86_64; do
             extension=tar.gz
             if [ "$platform" = windows-x86_64 ]; then extension=zip; fi
-            slug="deadbolt-ce-${archive_version}-${platform}.${extension}"
+            slug="deadbolt-community-${version}-${platform}.${extension}"
             if [ "${#slug}" -gt 128 ]; then
               echo "Archive name exceeds Console's artifact slug limit" >&2
               exit 1
@@ -242,13 +239,7 @@ jobs:
           done
           for artifact in release-assets/*; do
             test -f "$artifact"
-            aws s3 cp "$artifact" "s3://${R2_BUCKET_NAME}/ce/${GITHUB_REF_NAME}/${artifact##*/}" --endpoint-url "$R2_ENDPOINT_URL"
-          done
-          for platform in linux-x86_64 linux-arm64 windows-x86_64; do
-            extension=tar.gz
-            if [ "$platform" = windows-x86_64 ]; then extension=zip; fi
-            slug="deadbolt-ce-${archive_version}-${platform}.${extension}"
-            aws s3 cp "release-assets/$slug" "s3://${R2_BUCKET_NAME}/ce/$slug" --endpoint-url "$R2_ENDPOINT_URL"
+            aws s3 cp "$artifact" "s3://${R2_BUCKET_NAME}/${artifact##*/}" --endpoint-url "$R2_ENDPOINT_URL"
           done
       - name: Register Console releases
         env:
@@ -266,29 +257,25 @@ jobs:
           trap 'rm -f "$auth_file" "$response_file"' EXIT
           chmod 600 "$auth_file" "$response_file"
           printf 'Authorization: Bearer %s\n' "$CONSOLE_RELEASE_TOKEN" > "$auth_file"
-          archive_version="${GITHUB_REF_NAME//_/__}"
-          archive_version="${archive_version//+/_p}"
-          for platform in linux-x86_64 linux-arm64 windows-x86_64; do
+          version="${GITHUB_REF_NAME#v}"
+          for platform in linux-x86_64 linux-aarch64 windows-x86_64; do
             extension=tar.gz
             if [ "$platform" = windows-x86_64 ]; then extension=zip; fi
-            slug="deadbolt-ce-${archive_version}-${platform}.${extension}"
+            slug="deadbolt-community-${version}-${platform}.${extension}"
             artifact="release-assets/$slug"
-            catalog_platform="$platform"
-            if [ "$platform" = linux-arm64 ]; then catalog_platform=linux-aarch64; fi
             sha256="$(sha256sum "$artifact" | cut -d ' ' -f 1)"
             sha384="$(sha384sum "$artifact" | cut -d ' ' -f 1)"
-            prefix="ce/${GITHUB_REF_NAME}/${slug}"
             jq -n \
-              --arg edition ce \
-              --arg version "$GITHUB_REF_NAME" \
+              --arg edition community \
+              --arg version "$version" \
               --arg platform "$platform" \
               --arg slug "$slug" \
               --arg sha256 "$sha256" \
               --arg sha384 "$sha384" \
-              --arg object_key "ce/$slug" \
-              --arg signature "${prefix}.sig" \
-              --arg certificate "${prefix}.pem" \
-              --arg bundle "${prefix}.sigstore.json" \
+              --arg object_key "$slug" \
+              --arg signature "${slug}.sig" \
+              --arg certificate "${slug}.pem" \
+              --arg bundle "${slug}.sigstore.json" \
               '{edition: $edition, version: $version, platform: $platform,
                 artifact_slug: $slug, sha256: $sha256, sha384: $sha384,
                 signature_metadata: {type: "cosign-keyless", r2_object_key: $object_key,
@@ -297,11 +284,11 @@ jobs:
                 --request POST --header "@$auth_file" \
                 --header "Content-Type: application/json" \
                 --data-binary @- --output "$response_file" "$CONSOLE_RELEASE_API_URL"
-            jq -e --arg version "$GITHUB_REF_NAME" --arg slug "$slug" \
-              --arg platform "$catalog_platform" --arg sha256 "$sha256" --arg sha384 "$sha384" \
-              --arg object_key "ce/$slug" --arg signature "${prefix}.sig" \
-              --arg certificate "${prefix}.pem" --arg bundle "${prefix}.sigstore.json" \
-              '.edition == "ce" and .version == $version and .artifact_slug == $slug and
+            jq -e --arg version "$version" --arg slug "$slug" \
+              --arg platform "$platform" --arg sha256 "$sha256" --arg sha384 "$sha384" \
+              --arg object_key "$slug" --arg signature "${slug}.sig" \
+              --arg certificate "${slug}.pem" --arg bundle "${slug}.sigstore.json" \
+              '.edition == "community" and .version == $version and .artifact_slug == $slug and
                .platform == $platform and .sha256 == $sha256 and .sha384 == $sha384 and
                .signature_metadata.type == "cosign-keyless" and
                .signature_metadata.r2_object_key == $object_key and
@@ -343,7 +330,7 @@ jobs:
           fi
           mkdir -p evidence
           cp Cargo.lock evidence/Cargo.lock
-          aws s3 cp "s3://${R2_BUCKET_NAME}/ce/${GITHUB_REF_NAME}/SHA256SUMS.txt" \
+          aws s3 cp "s3://${R2_BUCKET_NAME}/SHA256SUMS.txt" \
             evidence/SHA256SUMS.txt --endpoint-url "$R2_ENDPOINT_URL"
           cargo_lock_base64="$(gzip -c evidence/Cargo.lock | base64 -w 0)"
           sha256sums_base64="$(base64 -w 0 evidence/SHA256SUMS.txt)"
