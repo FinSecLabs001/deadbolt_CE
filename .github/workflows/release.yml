@@ -31,7 +31,6 @@ jobs:
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-      PRIV_DEPS: ${{ github.event.repository.name == 'Deadbolt-Enterprise' && secrets.PRIV_DEPS || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,13 +41,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
-      - name: Configure private dependency credentials
-        if: github.event.repository.name == 'Deadbolt-Enterprise'
-        shell: bash
-        run: |
-          test -n "$PRIV_DEPS"
-          git config --global credential.https://github.com.helper \
-            '!f() { echo username=x-access-token; echo "password=$PRIV_DEPS"; }; f'
       - name: Install Linux ARM64 linker
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
@@ -105,7 +97,7 @@ jobs:
             cp "target/$TARGET/release/libdeadbolt_shim.so" package/
           fi
           cp LICENSE NOTICE package/
-          archive="deadbolt-${edition}-${VERSION}-${PLATFORM}"
+          archive="deadbolt-community-${VERSION}-${PLATFORM}"
           if [[ "$PLATFORM" == windows-* ]]; then
             python .github/scripts/release_assets.py archive package "release-assets/${archive}.zip" "$SOURCE_DATE_EPOCH"
           else
@@ -126,7 +118,6 @@ jobs:
       id-token: write
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-      PRIV_DEPS: ${{ github.event.repository.name == 'Deadbolt-Enterprise' && secrets.PRIV_DEPS || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -135,13 +126,6 @@ jobs:
         shell: bash
         run: echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.99.1
-      - name: Configure private dependency credentials
-        if: github.event.repository.name == 'Deadbolt-Enterprise'
-        shell: bash
-        run: |
-          test -n "$PRIV_DEPS"
-          git config --global credential.https://github.com.helper \
-            '!f() { echo username=x-access-token; echo "password=$PRIV_DEPS"; }; f'
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
