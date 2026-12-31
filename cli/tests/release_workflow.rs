@@ -120,13 +120,19 @@ fn release_workflow_locks_builds_and_verifies_before_publication()
     for expected in [
         "version=\"${GITHUB_REF_NAME#v}\"",
         "slug=\"deadbolt-community-${version}-${platform}.${extension}\"",
-        "s3://${R2_BUCKET_NAME}/${artifact##*/}",
+        "R2_ENDPOINT_URL=\"${R2_ENDPOINT_URL%/}\"",
+        "R2_ENDPOINT_URL=\"${R2_ENDPOINT_URL%/\"$R2_BUCKET_NAME\"}\"",
+        "curl --fail-with-body -sS -X PUT",
+        "--aws-sigv4 \"aws:amz:auto:s3\"",
+        "--user \"${R2_ACCESS_KEY_ID}:${R2_SECRET_ACCESS_KEY}\"",
+        "--upload-file \"$artifact\"",
+        "${R2_ENDPOINT_URL}/${R2_BUCKET_NAME}/${artifact##*/}",
         "linux-x86_64 linux-aarch64 windows-x86_64",
         "R2_BUCKET_NAME",
     ] {
         assert!(upload.contains(expected), "missing {expected}");
     }
-    assert!(!upload.contains("s3://${R2_BUCKET_NAME}/ce/"));
+    assert!(!upload.contains("aws s3 cp"));
     let register = steps[positions[3]]["run"]
         .as_str()
         .ok_or("missing registration script")?;
@@ -161,6 +167,7 @@ fn release_workflow_locks_builds_and_verifies_before_publication()
         .find_map(|step| step["run"].as_str())
         .ok_or("missing compliance script")?;
     assert!(sync.contains("s3://${R2_BUCKET_NAME}/SHA256SUMS.txt"));
+    assert!(sync.contains("R2_ENDPOINT_URL=\"${R2_ENDPOINT_URL%/\"$R2_BUCKET_NAME\"}\""));
     assert!(!sync.contains("gh release download"));
     Ok(())
 }
