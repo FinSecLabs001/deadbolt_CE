@@ -58,8 +58,25 @@ fn release_workflow_locks_builds_and_verifies_before_publication()
     }
     assert!(cargo_commands > 0);
     assert!(source.contains("SOURCE_DATE_EPOCH=$(git show -s --format=%ct"));
-    assert!(source.contains("archive_version=\"${VERSION//_/__}\""));
-    assert!(source.contains("archive_version=\"${archive_version//+/_p}\""));
+    let package = build_steps
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Package release"))
+        .ok_or("missing packaging step")?["run"]
+        .as_str()
+        .ok_or("missing packaging script")?;
+    assert!(package.contains("VERSION=\"${GITHUB_REF_NAME#v}\""));
+    assert!(package.contains("edition=community"));
+    assert!(package.contains("archive=\"deadbolt-${edition}-${VERSION}-${PLATFORM}\""));
+    let platforms: Vec<_> = workflow["jobs"]["build"]["strategy"]["matrix"]["include"]
+        .as_sequence()
+        .ok_or("missing build matrix")?
+        .iter()
+        .filter_map(|entry| entry["platform"].as_str())
+        .collect();
+    assert_eq!(
+        platforms,
+        ["windows-x86_64", "linux-x86_64", "linux-aarch64"]
+    );
     let publish = &workflow["jobs"]["publish"];
     assert_eq!(publish["permissions"]["id-token"].as_str(), Some("write"));
     let steps = publish["steps"]
@@ -101,18 +118,29 @@ fn release_workflow_locks_builds_and_verifies_before_publication()
         .as_str()
         .ok_or("missing upload script")?;
     for expected in [
-        "ce/${GITHUB_REF_NAME}/${artifact##*/}",
-        "ce/$slug",
-        "linux-x86_64 linux-arm64 windows-x86_64",
+        "version=\"${GITHUB_REF_NAME#v}\"",
+        "slug=\"deadbolt-community-${version}-${platform}.${extension}\"",
+        "s3://${R2_BUCKET_NAME}/${artifact##*/}",
+        "linux-x86_64 linux-aarch64 windows-x86_64",
         "R2_BUCKET_NAME",
     ] {
         assert!(upload.contains(expected), "missing {expected}");
     }
+    assert!(!upload.contains("s3://${R2_BUCKET_NAME}/ce/"));
     let register = steps[positions[3]]["run"]
         .as_str()
         .ok_or("missing registration script")?;
     for expected in [
-        "linux-x86_64 linux-arm64 windows-x86_64",
+        "version=\"${GITHUB_REF_NAME#v}\"",
+        "linux-x86_64 linux-aarch64 windows-x86_64",
+        "slug=\"deadbolt-community-${version}-${platform}.${extension}\"",
+        "--arg edition community",
+        "--arg version \"$version\"",
+        "--arg object_key \"$slug\"",
+        "--arg signature \"${slug}.sig\"",
+        "--arg certificate \"${slug}.pem\"",
+        "--arg bundle \"${slug}.sigstore.json\"",
+        ".edition == \"community\"",
         "artifact_slug: $slug",
         "sha256: $sha256",
         "sha384: $sha384",
@@ -120,7 +148,6 @@ fn release_workflow_locks_builds_and_verifies_before_publication()
         "sha256sum \"$artifact\"",
         "sha384sum \"$artifact\"",
         "--fail-with-body",
-        "linux-aarch64",
         ".signature_metadata.bundle == $bundle",
     ] {
         assert!(register.contains(expected), "missing {expected}");
@@ -133,7 +160,7 @@ fn release_workflow_locks_builds_and_verifies_before_publication()
         .iter()
         .find_map(|step| step["run"].as_str())
         .ok_or("missing compliance script")?;
-    assert!(sync.contains("ce/${GITHUB_REF_NAME}/SHA256SUMS.txt"));
+    assert!(sync.contains("s3://${R2_BUCKET_NAME}/SHA256SUMS.txt"));
     assert!(!sync.contains("gh release download"));
     Ok(())
 }

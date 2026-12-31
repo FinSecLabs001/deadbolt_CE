@@ -386,18 +386,16 @@ guaranteed even though dependencies, Rust version, and archive metadata are
 fixed.
 
 Tagged releases upload all payloads, `SHA256SUMS.txt`, and their Cosign
-signature, certificate, and bundle files to the private R2 bucket under
-`ce/<tag>/`. The three archives are also uploaded as `ce/<archive-name>`:
-Console's download handler appends the catalog's slash-free artifact slug to a
-fixed community storage URL, not to a version-specific path. Configure
-`COMMUNITY_STORAGE_BUCKET_URL` to point to the same bucket's `ce/` prefix.
-Tags must satisfy Console's version validation and archive slug length limit.
-In archive names, `_` is escaped as `__` and `+` as `_p`; the catalog version
-and versioned R2 prefix retain the original tag.
+signature, certificate, and bundle files to the private R2 bucket root.
+Configure `COMMUNITY_STORAGE_BUCKET_URL` to point to that root. Archive names
+use `deadbolt-community-<version>-<platform>.<extension>`, and the catalog
+version and archive names omit the tag's leading `v`. Shared filenames such
+as `SHA256SUMS.txt` are overwritten by the next release. Tags must satisfy
+Console's version validation and archive slug length limit.
 The workflow registers each archive with the Console CI release endpoint after
 the uploads succeed, including its SHA-256, required SHA-384, and R2 keys for
-its Cosign provenance in `signature_metadata`. Console maps `linux-arm64` to
-its `linux-aarch64` catalog platform. A failed upload or registration fails the
+its Cosign provenance in `signature_metadata`. The ARM64 platform is named
+`linux-aarch64`. A failed upload or registration fails the
 release job; successful earlier registrations are not rolled back.
 
 Set the repository variable `R2_BUCKET_NAME` and secrets `R2_ACCESS_KEY_ID`,

@@ -354,7 +354,7 @@ Use `sha256sum --ignore-missing -c SHA256SUMS.txt` if you downloaded only some
 of the assets. On Windows PowerShell, verify an archive with:
 
 ```powershell
-(Get-FileHash .\deadbolt-ce-v0.1.1-windows-x86_64.zip -Algorithm SHA256).Hash
+(Get-FileHash .\deadbolt-community-0.1.1-windows-x86_64.zip -Algorithm SHA256).Hash
 ```
 
 Compare the reported hash with the matching entry in `SHA256SUMS.txt`. Review
