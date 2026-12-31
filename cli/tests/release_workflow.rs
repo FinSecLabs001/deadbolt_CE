@@ -66,7 +66,7 @@ fn release_workflow_locks_builds_and_verifies_before_publication()
         .ok_or("missing packaging script")?;
     assert!(package.contains("VERSION=\"${GITHUB_REF_NAME#v}\""));
     assert!(package.contains("edition=community"));
-    assert!(package.contains("archive=\"deadbolt-${edition}-${VERSION}-${PLATFORM}\""));
+    assert!(package.contains("archive=\"deadbolt-community-${VERSION}-${PLATFORM}\""));
     let platforms: Vec<_> = workflow["jobs"]["build"]["strategy"]["matrix"]["include"]
         .as_sequence()
         .ok_or("missing build matrix")?
