@@ -21,6 +21,8 @@ fn release_workflow_locks_builds_and_verifies_before_publication()
     }
     assert!(cargo_commands > 0);
     assert!(source.contains("SOURCE_DATE_EPOCH=$(git show -s --format=%ct"));
+    assert!(source.contains("archive_version=\"${VERSION//_/__}\""));
+    assert!(source.contains("archive_version=\"${archive_version//+/_p}\""));
     let publish = &workflow["jobs"]["publish"];
     assert_eq!(publish["permissions"]["id-token"].as_str(), Some("write"));
     let steps = publish["steps"]
@@ -30,6 +32,7 @@ fn release_workflow_locks_builds_and_verifies_before_publication()
         "Test release packaging and offline signatures",
         "Generate checksums and verify keyless signatures",
         "Upload archives to Cloudflare R2",
+        "Register Console releases",
         "Publish GitHub Release",
     ]
     .iter()
@@ -57,5 +60,43 @@ fn release_workflow_locks_builds_and_verifies_before_publication()
     ] {
         assert!(script.contains(expected), "missing {expected}");
     }
+    let upload = steps[positions[2]]["run"]
+        .as_str()
+        .ok_or("missing upload script")?;
+    for expected in [
+        "ce/${GITHUB_REF_NAME}/${artifact##*/}",
+        "ce/$slug",
+        "linux-x86_64 linux-arm64 windows-x86_64",
+        "R2_BUCKET_NAME",
+    ] {
+        assert!(upload.contains(expected), "missing {expected}");
+    }
+    let register = steps[positions[3]]["run"]
+        .as_str()
+        .ok_or("missing registration script")?;
+    for expected in [
+        "linux-x86_64 linux-arm64 windows-x86_64",
+        "artifact_slug: $slug",
+        "sha256: $sha256",
+        "sha384: $sha384",
+        "signature_metadata:",
+        "sha256sum \"$artifact\"",
+        "sha384sum \"$artifact\"",
+        "--fail-with-body",
+        "linux-aarch64",
+        ".signature_metadata.bundle == $bundle",
+    ] {
+        assert!(register.contains(expected), "missing {expected}");
+    }
+    assert!(steps[positions[4]]["with"]["files"].is_null());
+    let sync_steps = workflow["jobs"]["sync-compliance"]["steps"]
+        .as_sequence()
+        .ok_or("missing compliance steps")?;
+    let sync = sync_steps
+        .iter()
+        .find_map(|step| step["run"].as_str())
+        .ok_or("missing compliance script")?;
+    assert!(sync.contains("ce/${GITHUB_REF_NAME}/SHA256SUMS.txt"));
+    assert!(!sync.contains("gh release download"));
     Ok(())
 }

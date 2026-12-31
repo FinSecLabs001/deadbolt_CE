@@ -26,7 +26,7 @@ jobs:
             suffix: ''
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
-            platform: linux-aarch64
+            platform: linux-arm64
             suffix: ''
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
@@ -66,9 +66,12 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="$GITHUB_REF_NAME"
-          case "$VERSION" in
-            */*) echo "Tag cannot contain a slash: $VERSION" >&2; exit 1 ;;
-          esac
+          if [[ ! "$VERSION" =~ ^v[A-Za-z0-9._+-]*$ || "$VERSION" == *..* || ${#VERSION} -gt 64 ]]; then
+            echo "Tag is not compatible with Console release registration" >&2
+            exit 1
+          fi
+          archive_version="${VERSION//_/__}"
+          archive_version="${archive_version//+/_p}"
           edition=ce
           if [[ "${REPOSITORY_NAME,,}" == "deadbolt-enterprise" ]]; then
             edition=enterprise
@@ -104,7 +107,7 @@ jobs:
             cp "target/$TARGET/release/libdeadbolt_shim.so" package/
           fi
           cp LICENSE NOTICE package/
-          archive="deadbolt-${edition}-${VERSION}-${PLATFORM}"
+          archive="deadbolt-${edition}-${archive_version}-${PLATFORM}"
           if [[ "$PLATFORM" == windows-* ]]; then
             python .github/scripts/release_assets.py archive package "release-assets/${archive}.zip" "$SOURCE_DATE_EPOCH"
           else
@@ -197,21 +200,110 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
           R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
         run: |
           set -euo pipefail
           test -n "$AWS_ACCESS_KEY_ID"
           test -n "$AWS_SECRET_ACCESS_KEY"
-          test -n "$R2_ENDPOINT_URL"
+          test -n "$R2_BUCKET_NAME"
+          if [ -z "$R2_ENDPOINT_URL" ] && [ -n "$CF_ACCOUNT_ID" ]; then
+            R2_ENDPOINT_URL="https://${CF_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          fi
+          if [[ "$R2_ENDPOINT_URL" != https://* ]]; then
+            echo "R2 endpoint must use HTTPS" >&2
+            exit 1
+          fi
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[A-Za-z0-9._+-]*$ || "$GITHUB_REF_NAME" == *..* || ${#GITHUB_REF_NAME} -gt 64 ]]; then
+            echo "Tag is not compatible with Console release registration" >&2
+            exit 1
+          fi
+          archive_version="${GITHUB_REF_NAME//_/__}"
+          archive_version="${archive_version//+/_p}"
+          for platform in linux-x86_64 linux-arm64 windows-x86_64; do
+            extension=tar.gz
+            if [ "$platform" = windows-x86_64 ]; then extension=zip; fi
+            slug="deadbolt-ce-${archive_version}-${platform}.${extension}"
+            if [ "${#slug}" -gt 128 ]; then
+              echo "Archive name exceeds Console's artifact slug limit" >&2
+              exit 1
+            fi
+            test -s "release-assets/$slug"
+            for suffix in .sig .pem .sigstore.json; do
+              test -s "release-assets/$slug$suffix"
+            done
+          done
           for artifact in release-assets/*; do
             test -f "$artifact"
-            aws s3 cp "$artifact" "s3://deadbolt-releases/${artifact##*/}" --endpoint-url "$R2_ENDPOINT_URL"
+            aws s3 cp "$artifact" "s3://${R2_BUCKET_NAME}/ce/${GITHUB_REF_NAME}/${artifact##*/}" --endpoint-url "$R2_ENDPOINT_URL"
+          done
+          for platform in linux-x86_64 linux-arm64 windows-x86_64; do
+            extension=tar.gz
+            if [ "$platform" = windows-x86_64 ]; then extension=zip; fi
+            slug="deadbolt-ce-${archive_version}-${platform}.${extension}"
+            aws s3 cp "release-assets/$slug" "s3://${R2_BUCKET_NAME}/ce/$slug" --endpoint-url "$R2_ENDPOINT_URL"
+          done
+      - name: Register Console releases
+        env:
+          CONSOLE_RELEASE_API_URL: ${{ secrets.CONSOLE_RELEASE_API_URL }}
+          CONSOLE_RELEASE_TOKEN: ${{ secrets.CONSOLE_RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$CONSOLE_RELEASE_TOKEN"
+          if [[ "$CONSOLE_RELEASE_API_URL" != https://* ]]; then
+            echo "Console release API URL must use HTTPS" >&2
+            exit 1
+          fi
+          auth_file="$(mktemp)"
+          response_file="$(mktemp)"
+          trap 'rm -f "$auth_file" "$response_file"' EXIT
+          chmod 600 "$auth_file" "$response_file"
+          printf 'Authorization: Bearer %s\n' "$CONSOLE_RELEASE_TOKEN" > "$auth_file"
+          archive_version="${GITHUB_REF_NAME//_/__}"
+          archive_version="${archive_version//+/_p}"
+          for platform in linux-x86_64 linux-arm64 windows-x86_64; do
+            extension=tar.gz
+            if [ "$platform" = windows-x86_64 ]; then extension=zip; fi
+            slug="deadbolt-ce-${archive_version}-${platform}.${extension}"
+            artifact="release-assets/$slug"
+            catalog_platform="$platform"
+            if [ "$platform" = linux-arm64 ]; then catalog_platform=linux-aarch64; fi
+            sha256="$(sha256sum "$artifact" | cut -d ' ' -f 1)"
+            sha384="$(sha384sum "$artifact" | cut -d ' ' -f 1)"
+            prefix="ce/${GITHUB_REF_NAME}/${slug}"
+            jq -n \
+              --arg edition ce \
+              --arg version "$GITHUB_REF_NAME" \
+              --arg platform "$platform" \
+              --arg slug "$slug" \
+              --arg sha256 "$sha256" \
+              --arg sha384 "$sha384" \
+              --arg object_key "ce/$slug" \
+              --arg signature "${prefix}.sig" \
+              --arg certificate "${prefix}.pem" \
+              --arg bundle "${prefix}.sigstore.json" \
+              '{edition: $edition, version: $version, platform: $platform,
+                artifact_slug: $slug, sha256: $sha256, sha384: $sha384,
+                signature_metadata: {type: "cosign-keyless", r2_object_key: $object_key,
+                  signature: $signature, certificate: $certificate, bundle: $bundle}}' |
+              curl --fail-with-body --silent --show-error \
+                --request POST --header "@$auth_file" \
+                --header "Content-Type: application/json" \
+                --data-binary @- --output "$response_file" "$CONSOLE_RELEASE_API_URL"
+            jq -e --arg version "$GITHUB_REF_NAME" --arg slug "$slug" \
+              --arg platform "$catalog_platform" --arg sha256 "$sha256" --arg sha384 "$sha384" \
+              --arg object_key "ce/$slug" --arg signature "${prefix}.sig" \
+              --arg certificate "${prefix}.pem" --arg bundle "${prefix}.sigstore.json" \
+              '.edition == "ce" and .version == $version and .artifact_slug == $slug and
+               .platform == $platform and .sha256 == $sha256 and .sha384 == $sha384 and
+               .signature_metadata.type == "cosign-keyless" and
+               .signature_metadata.r2_object_key == $object_key and
+               .signature_metadata.signature == $signature and
+               .signature_metadata.certificate == $certificate and
+               .signature_metadata.bundle == $bundle' "$response_file" > /dev/null
           done
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            release-assets/*
-          fail_on_unmatched_files: true
 
   sync-compliance:
     name: Sync release compliance evidence
@@ -222,14 +314,28 @@ jobs:
       - name: Prepare evidence and dispatch compliance sync
         env:
           COMPLIANCE_SYNC: ${{ secrets.COMPLIANCE_SYNC }}
-          GH_TOKEN: ${{ github.token }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
         run: |
+          set -euo pipefail
+          test -n "$AWS_ACCESS_KEY_ID"
+          test -n "$AWS_SECRET_ACCESS_KEY"
+          test -n "$R2_BUCKET_NAME"
+          if [ -z "$R2_ENDPOINT_URL" ] && [ -n "$CF_ACCOUNT_ID" ]; then
+            R2_ENDPOINT_URL="https://${CF_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          fi
+          if [[ "$R2_ENDPOINT_URL" != https://* ]]; then
+            echo "R2 endpoint must use HTTPS" >&2
+            exit 1
+          fi
           mkdir -p evidence
           cp Cargo.lock evidence/Cargo.lock
-          gh release download "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern SHA256SUMS.txt \
-            --dir evidence
+          aws s3 cp "s3://${R2_BUCKET_NAME}/ce/${GITHUB_REF_NAME}/SHA256SUMS.txt" \
+            evidence/SHA256SUMS.txt --endpoint-url "$R2_ENDPOINT_URL"
           cargo_lock_base64="$(gzip -c evidence/Cargo.lock | base64 -w 0)"
           sha256sums_base64="$(base64 -w 0 evidence/SHA256SUMS.txt)"
           jq -n \

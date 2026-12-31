@@ -377,13 +377,38 @@ Before any GitHub Release or R2 upload, the publish job signs every payload and
 the checksum manifest with GitHub Actions OIDC and Sigstore Cosign, produces
 `.sig`, `.pem`, and `.sigstore.json` files, and immediately verifies each
 signature, certificate, bundle, issuer, and exact workflow identity
-(`release.yml:148-209`). Verification uses Sigstore Fulcio trust roots and the
+(`.github/workflows/release.yml`). Verification uses Sigstore Fulcio trust roots and the
 Rekor transparency log; the `.pem` supplied beside an artifact is not a trust
 root. The workflow fails before upload on missing or invalid provenance.
 The host runner images and system linkers are not hermetically pinned, so
 byte-for-byte binary reproducibility across different runner images is not
 guaranteed even though dependencies, Rust version, and archive metadata are
 fixed.
+
+Tagged releases upload all payloads, `SHA256SUMS.txt`, and their Cosign
+signature, certificate, and bundle files to the private R2 bucket under
+`ce/<tag>/`. The three archives are also uploaded as `ce/<archive-name>`:
+Console's download handler appends the catalog's slash-free artifact slug to a
+fixed community storage URL, not to a version-specific path. Configure
+`COMMUNITY_STORAGE_BUCKET_URL` to point to the same bucket's `ce/` prefix.
+Tags must satisfy Console's version validation and archive slug length limit.
+In archive names, `_` is escaped as `__` and `+` as `_p`; the catalog version
+and versioned R2 prefix retain the original tag.
+The workflow registers each archive with the Console CI release endpoint after
+the uploads succeed, including its SHA-256, required SHA-384, and R2 keys for
+its Cosign provenance in `signature_metadata`. Console maps `linux-arm64` to
+its `linux-aarch64` catalog platform. A failed upload or registration fails the
+release job; successful earlier registrations are not rolled back.
+
+Set the repository variable `R2_BUCKET_NAME` and secrets `R2_ACCESS_KEY_ID`,
+`R2_SECRET_ACCESS_KEY`, and either `R2_ENDPOINT_URL` or `CF_ACCOUNT_ID` (used
+to construct the R2 endpoint). Set `CONSOLE_RELEASE_API_URL` to the HTTPS CI
+registration endpoint and `CONSOLE_RELEASE_TOKEN` to its machine token. The
+bucket must remain private. GitHub Releases contain release metadata only, not
+new binary attachments; existing attachments on previously published releases
+are not removed. Compliance sync retrieves the checksum manifest from R2.
+The Windows archive is Cosign-signed; the workflow does not produce an
+Authenticode signature.
 
 From a release directory, verify the manifest signature with a regex pinned to
 the actual repository, workflow, and release tag, then verify checksums:
