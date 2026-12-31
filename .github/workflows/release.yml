@@ -157,7 +157,7 @@ jobs:
       - name: Generate CycloneDX SBOM
         run: |
           cargo install --locked --version 0.5.10 cargo-cyclonedx
-          cargo cyclonedx --manifest-path cli/Cargo.toml --format json --describe crate --target all
+          cargo cyclonedx --manifest-path cli/Cargo.toml --format json --override-filename bom --target all
           mv cli/bom.json release-assets/deadbolt-sbom.cdx.json
           cp LICENSE NOTICE release-assets/
       - name: Generate checksums and verify keyless signatures
