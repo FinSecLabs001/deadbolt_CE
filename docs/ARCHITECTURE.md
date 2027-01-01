@@ -400,7 +400,9 @@ release job; successful earlier registrations are not rolled back.
 
 Set the repository variable `R2_BUCKET_NAME` and secrets `R2_ACCESS_KEY_ID`,
 `R2_SECRET_ACCESS_KEY`, and either `R2_ENDPOINT_URL` or `CF_ACCOUNT_ID` (used
-to construct the R2 endpoint). Set `CONSOLE_RELEASE_API_URL` to the HTTPS CI
+to construct the R2 endpoint). A trailing bucket name and slash in
+`R2_ENDPOINT_URL` are removed before uploads and compliance sync. Set
+`CONSOLE_RELEASE_API_URL` to the HTTPS CI
 registration endpoint and `CONSOLE_RELEASE_TOKEN` to its machine token. The
 bucket must remain private. GitHub Releases contain release metadata only, not
 new binary attachments; existing attachments on previously published releases
